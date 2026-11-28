@@ -1223,3 +1223,380 @@ async fn block_size_repair_is_exact_idempotent_and_skips_incomplete_blocks() {
 
     cleanup(&pool, from, to, &[miner]).await;
 }
+
+// ---------------------------------------------------------------------------
+// Address-heavy blocks at consensus limits.
+//
+// Testnet block 4,668,279 (2026-11-26) touched 23,401 distinct transparent
+// addresses and stalled the indexer for 48 hours: one advisory lock per
+// address exhausted PostgreSQL's shared lock table. These tests rebuild that
+// block's shape, a 13,000-input sweep and a 58,000-output block (about the
+// most transparent outputs a 2 MB block can hold), write them through the
+// real path, and check every summary, spent flag and balance afterwards.
+// ---------------------------------------------------------------------------
+
+const HEAVY_VALUE: i64 = 20_000;
+
+fn heavy_tx(
+    txid: String,
+    height: u32,
+    block_hash: &str,
+    inputs: Vec<(String, u32, String, i64)>,
+    outputs: Vec<(String, i64)>,
+) -> Transaction {
+    let value_in: i64 = inputs.iter().map(|input| input.3).sum();
+    let value_out: i64 = outputs.iter().map(|output| output.1).sum();
+    let mut tx = coinbase_tx(&txid, height, block_hash, "unused", 0);
+    tx.vin_count = u16::try_from(inputs.len()).expect("vin fits u16");
+    tx.vout_count = u16::try_from(outputs.len()).expect("vout fits u16");
+    // Roughly the serialized size of P2PKH inputs and outputs.
+    tx.size = 10 + 148 * inputs.len() as u32 + 34 * outputs.len() as u32;
+    tx.transparent_value_in = value_in;
+    tx.transparent_value_out = value_out;
+    tx.fee = Some(value_in - value_out);
+    tx.vin = inputs
+        .into_iter()
+        .map(|(prev_txid, prev_vout, address, value)| TransparentInput {
+            txid: prev_txid,
+            vout: prev_vout,
+            address: Some(address),
+            value: Some(value),
+            is_coinbase: false,
+            script_sig: None,
+        })
+        .collect();
+    tx.vout = outputs
+        .into_iter()
+        .enumerate()
+        .map(|(n, (address, value))| TransparentOutput {
+            n: n as u32,
+            value,
+            address: Some(address),
+            script_type: "pubkeyhash".to_string(),
+            script_pub_key: None,
+            pubkey_exposures: vec![],
+        })
+        .collect();
+    tx
+}
+
+fn coinbase_to(
+    txid: String,
+    height: u32,
+    block_hash: &str,
+    outputs: Vec<(String, i64)>,
+) -> Transaction {
+    let mut tx = heavy_tx(txid, height, block_hash, vec![], outputs);
+    tx.vin_count = 1;
+    tx.vin = coinbase_tx("x", height, block_hash, "unused", 0).vin;
+    tx.transparent_value_in = 0;
+    tx.fee = None;
+    tx
+}
+
+/// Expected summary per address, built from the same transactions the test
+/// writes: (balance, received, sent, distinct txids).
+#[derive(Default)]
+struct ExpectedSummary {
+    received: i64,
+    sent: i64,
+    txids: std::collections::HashSet<String>,
+}
+
+fn expect_block(
+    expected: &mut std::collections::HashMap<String, ExpectedSummary>,
+    txs: &[Transaction],
+) {
+    for tx in txs {
+        for output in &tx.vout {
+            let entry = expected.entry(output.address.clone().unwrap()).or_default();
+            entry.received += output.value;
+            entry.txids.insert(tx.txid.clone());
+        }
+        for input in tx.vin.iter().filter(|input| !input.is_coinbase) {
+            let entry = expected.entry(input.address.clone().unwrap()).or_default();
+            entry.sent += input.value.unwrap();
+            entry.txids.insert(tx.txid.clone());
+        }
+    }
+}
+
+fn distinct_addresses(txs: &[Transaction]) -> usize {
+    let mut set = std::collections::HashSet::new();
+    for tx in txs {
+        set.extend(tx.vout.iter().filter_map(|o| o.address.as_deref()));
+        set.extend(tx.vin.iter().filter_map(|i| i.address.as_deref()));
+    }
+    set.len()
+}
+
+#[tokio::test]
+async fn address_heavy_blocks_at_consensus_limits_index_exactly() {
+    let _guard = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let base = 91_000_000u32;
+    let (h0, h1, h2, h3) = (base, base + 1, base + 2, base + 3);
+    let hash = |height: u32| format!("{height:064x}");
+    let txid = |tag: &str, index: usize| format!("{:0>64}", format!("{tag}{index:x}"));
+    let funder = "tmHEAVYfunder".to_string();
+    let sink = "tmHEAVYsink".to_string();
+    let miner = "tmHEAVYminer".to_string();
+    let fan = |i: usize| format!("tmHEAVYfan{i:05}");
+    let pre = |i: usize| format!("tmHEAVYpre{i:05}");
+    let wide = |i: usize| format!("tmHEAVYwide{i:05}");
+
+    // h0: coinbase funds the funder (5 outputs) and 10,400 consolidation sources.
+    let mut h0_outputs: Vec<(String, i64)> = (0..5).map(|_| (funder.clone(), 60_000_000)).collect();
+    h0_outputs.extend((0..10_400).map(|i| (pre(i), HEAVY_VALUE)));
+    let h0_txs = vec![coinbase_to(txid("a0", 0), h0, &hash(h0), h0_outputs)];
+
+    // h1: the 4,668,279 shape. Five fan-outs (4 × 2,800 + 1 × 1,800 fresh
+    // addresses plus change) and 16 consolidations of 650 inputs into one output.
+    let mut h1_txs = vec![coinbase_to(
+        txid("b0", 0),
+        h1,
+        &hash(h1),
+        vec![(miner.clone(), 312_500_000)],
+    )];
+    let mut next_fan = 0usize;
+    for (k, width) in [2_800usize, 2_800, 2_800, 2_800, 1_800]
+        .into_iter()
+        .enumerate()
+    {
+        let mut outputs: Vec<(String, i64)> = (next_fan..next_fan + width)
+            .map(|i| (fan(i), HEAVY_VALUE))
+            .collect();
+        next_fan += width;
+        let change = 60_000_000 - HEAVY_VALUE * width as i64 - 400 * width as i64;
+        outputs.push((funder.clone(), change));
+        h1_txs.push(heavy_tx(
+            txid("b1", k),
+            h1,
+            &hash(h1),
+            vec![(h0_txs[0].txid.clone(), k as u32, funder.clone(), 60_000_000)],
+            outputs,
+        ));
+    }
+    for k in 0..16usize {
+        let inputs = (k * 650..(k + 1) * 650)
+            .map(|i| (h0_txs[0].txid.clone(), 5 + i as u32, pre(i), HEAVY_VALUE))
+            .collect();
+        h1_txs.push(heavy_tx(
+            txid("b2", k),
+            h1,
+            &hash(h1),
+            inputs,
+            vec![(sink.clone(), 650 * HEAVY_VALUE - 1_000)],
+        ));
+    }
+    assert_eq!(next_fan, 13_000);
+    assert_eq!(distinct_addresses(&h1_txs), 23_403);
+
+    // h2: sweep 13,000 fan-out outputs back into one address (20 × 650 inputs).
+    let mut h2_txs = vec![coinbase_to(
+        txid("c0", 0),
+        h2,
+        &hash(h2),
+        vec![(miner.clone(), 312_500_000)],
+    )];
+    let mut fan_outpoint = Vec::with_capacity(13_000);
+    for (k, width) in [2_800usize, 2_800, 2_800, 2_800, 1_800]
+        .into_iter()
+        .enumerate()
+    {
+        for n in 0..width {
+            fan_outpoint.push((h1_txs[1 + k].txid.clone(), n as u32));
+        }
+    }
+    for k in 0..20usize {
+        let inputs = (k * 650..(k + 1) * 650)
+            .map(|i| {
+                (
+                    fan_outpoint[i].0.clone(),
+                    fan_outpoint[i].1,
+                    fan(i),
+                    HEAVY_VALUE,
+                )
+            })
+            .collect();
+        h2_txs.push(heavy_tx(
+            txid("c1", k),
+            h2,
+            &hash(h2),
+            inputs,
+            vec![(sink.clone(), 650 * HEAVY_VALUE - 1_000)],
+        ));
+    }
+
+    // h3: about the most transparent outputs a 2 MB block holds, 58,000
+    // distinct addresses from 20 transactions, each spending one sink output.
+    let mut h3_txs = vec![coinbase_to(
+        txid("d0", 0),
+        h3,
+        &hash(h3),
+        vec![(miner.clone(), 312_500_000)],
+    )];
+    for k in 0..20usize {
+        let source = &h2_txs[1 + k];
+        let budget = source.vout[0].value;
+        let outputs: Vec<(String, i64)> = (k * 2_900..(k + 1) * 2_900)
+            .map(|i| (wide(i), 100))
+            .collect();
+        let mut outputs = outputs;
+        outputs.push((sink.clone(), budget - 2_900 * 100 - 2_900 * 5));
+        h3_txs.push(heavy_tx(
+            txid("d1", k),
+            h3,
+            &hash(h3),
+            vec![(source.txid.clone(), 0, sink.clone(), budget)],
+            outputs,
+        ));
+    }
+    assert_eq!(distinct_addresses(&h3_txs), 58_002);
+
+    let blocks = [(h0, &h0_txs), (h1, &h1_txs), (h2, &h2_txs), (h3, &h3_txs)];
+    let mut expected = std::collections::HashMap::new();
+    let mut all_txids = Vec::new();
+    for (_, txs) in &blocks {
+        expect_block(&mut expected, txs);
+        all_txids.extend(txs.iter().map(|tx| tx.txid.clone()));
+    }
+    let owned_addresses: Vec<String> = expected.keys().cloned().collect();
+    let address_refs: Vec<&str> = owned_addresses.iter().map(String::as_str).collect();
+
+    cleanup(&pool, h0, h3, &address_refs).await;
+    delete_inputs_and_outputs(&pool, &all_txids).await;
+
+    for (height, txs) in &blocks {
+        let result = w
+            .batch_insert_with_header_and_flows_measured(
+                *height,
+                &hash(*height),
+                1_795_718_272 + u64::from(*height - base) * 25,
+                txs,
+                &[],
+                &header(1_795_718_272),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("block {height} must index: {error}"));
+        let m = &result.metrics;
+        eprintln!(
+            "heavy block {height}: txs={} addresses={} total={}ms tx_data={}ms pubkeys={}ms spent={}ms flows={}ms address_summaries={}ms commit={}ms",
+            txs.len(),
+            distinct_addresses(txs),
+            m.total_us / 1000,
+            m.transaction_data_us / 1000,
+            m.pubkey_exposures_us / 1000,
+            m.spent_marking_us / 1000,
+            m.flows_us / 1000,
+            m.address_summaries_us / 1000,
+            m.commit_us / 1000,
+        );
+    }
+
+    // Every touched address has exactly the summary its activity implies.
+    let rows: Vec<(String, i64, i64, i64, i32)> = sqlx::query_as(
+        "SELECT address, balance, total_received, total_sent, tx_count FROM addresses WHERE address = ANY($1)",
+    )
+    .bind(&address_refs)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        expected.len(),
+        "every touched address needs a summary"
+    );
+    for (address, balance, received, sent, tx_count) in rows {
+        let want = &expected[&address];
+        assert_eq!(
+            (balance, received, sent, tx_count as usize),
+            (
+                want.received - want.sent,
+                want.received,
+                want.sent,
+                want.txids.len()
+            ),
+            "summary mismatch for {address}"
+        );
+    }
+
+    // Every input marked its previous output spent, and nothing else is spent.
+    let wrong_spent: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transaction_inputs i \
+         JOIN transaction_outputs o ON o.txid = i.prev_txid AND o.vout_index = i.prev_vout \
+         WHERE i.txid = ANY($1) AND (o.spent IS NOT TRUE OR o.spent_txid IS DISTINCT FROM i.txid)",
+    )
+    .bind(&all_txids)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(wrong_spent, 0);
+    let spent_outputs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transaction_outputs WHERE txid = ANY($1) AND spent IS TRUE",
+    )
+    .bind(&all_txids)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let inputs_written: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transaction_inputs WHERE txid = ANY($1) AND prev_txid = ANY($1)",
+    )
+    .bind(&all_txids)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(spent_outputs, inputs_written);
+    assert_eq!(inputs_written, 5 + 10_400 + 13_000 + 20);
+
+    // Balance equals unspent outputs for every touched address.
+    let balance_vs_utxo: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM addresses a \
+         LEFT JOIN LATERAL (SELECT COALESCE(SUM(value), 0) AS utxo FROM transaction_outputs o \
+             WHERE o.address = a.address AND o.spent IS NOT TRUE) u ON TRUE \
+         WHERE a.address = ANY($1) AND a.balance IS DISTINCT FROM u.utxo",
+    )
+    .bind(&address_refs)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(balance_vs_utxo, 0);
+
+    // Replaying the heaviest block is idempotent and still bounded.
+    w.batch_insert_with_header_and_flows(
+        h1,
+        &hash(h1),
+        1_795_718_297,
+        &h1_txs,
+        &[],
+        &header(1_795_718_272),
+    )
+    .await
+    .expect("replay of the 23,403-address block must index");
+    let funder_row = address_row(&pool, &funder).await.expect("funder summary");
+    let want = &expected[&funder];
+    assert_eq!(
+        funder_row.0,
+        want.received - want.sent,
+        "replay must not double-apply"
+    );
+
+    cleanup(&pool, h0, h3, &address_refs).await;
+    delete_inputs_and_outputs(&pool, &all_txids).await;
+}
+
+/// Input and output rows are keyed by txid and do not cascade from
+/// `transactions`, so heavy-block tests remove their own.
+async fn delete_inputs_and_outputs(pool: &PgPool, txids: &[String]) {
+    sqlx::query("DELETE FROM transaction_inputs WHERE txid = ANY($1)")
+        .bind(txids)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM transaction_outputs WHERE txid = ANY($1)")
+        .bind(txids)
+        .execute(pool)
+        .await
+        .unwrap();
+}
