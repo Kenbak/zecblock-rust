@@ -381,3 +381,42 @@ tests:
               summary: "This observer has 189 saved records and the backlog has not shrunk for 25 minutes."
               impact: "Nothing is lost yet (they are saved locally), but they are not counted on the site."
               action: "Check the observer can reach the database over WireGuard (wg show) and that PostgreSQL accepts it."
+
+  - name: Ask feed guard headroom warns before the guard can act
+    interval: 1m
+    input_series:
+      # 220 GiB free of 1755 GiB: below 320 GiB, fires after 10m.
+      - series: 'node_filesystem_avail_bytes{instance="10.77.0.1:9100",host="primary",mountpoint="/",fstype="ext4",device="/dev/md2"}'
+        values: '236223201280x15'
+      - series: 'node_filesystem_size_bytes{instance="10.77.0.1:9100",host="primary",mountpoint="/",fstype="ext4",device="/dev/md2"}'
+        values: '1884378218496x15'
+      # 480 GiB free (27%) on an observer and on the standby root never fire this alert.
+      - series: 'node_filesystem_avail_bytes{instance="10.77.0.20:9100",host="standby",mountpoint="/",fstype="ext4",device="/dev/nvme1n1p3"}'
+        values: '10737418240x15'
+      - series: 'node_filesystem_size_bytes{instance="10.77.0.20:9100",host="standby",mountpoint="/",fstype="ext4",device="/dev/nvme1n1p3"}'
+        values: '494927806464x15'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AskFeedGuardHeadroomLow
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AskFeedGuardHeadroomLow
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary, mountpoint: "/", fstype: ext4, device: /dev/md2}
+            exp_annotations:
+              title: "Main server disk getting close to the Ask feed limits"
+              summary: "The main server's database disk has 220GiB free."
+              impact: "Below 256 GiB or 20% free the Ask analytics feed guard starts warning, and in an emergency (under 64 GiB or 5%) it drops the feed, which then needs a rebuild of several hours."
+              action: "Free space on the main server before it drops further (old node backups, logs), and keep large maintenance backups off the database disk."
+
+  - name: Ask feed guard headroom stays quiet with enough space
+    interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{instance="10.77.0.1:9100",host="primary",mountpoint="/",fstype="ext4",device="/dev/md2"}'
+        values: '515396075520x15'
+      - series: 'node_filesystem_size_bytes{instance="10.77.0.1:9100",host="primary",mountpoint="/",fstype="ext4",device="/dev/md2"}'
+        values: '1884378218496x15'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: AskFeedGuardHeadroomLow
+        exp_alerts: []

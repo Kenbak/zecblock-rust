@@ -78,6 +78,24 @@ groups:
           summary: "{{ $labels.mountpoint }} has only {{ $value | humanizePercentage }} free space left."
           impact: "If the disk fills up, the database, node or indexer will stop writing and the site can break."
           action: "Free up space today: check large logs and old backups (du -sh /var/log /root/backups), or resize the disk."
+      - alert: AskFeedGuardHeadroomLow
+        # The Ask analytics feed guard on the primary drops the feed's replication
+        # slot in a disk emergency (<64 GiB or <5% free with WAL retained), and a
+        # dropped slot needs a multi-hour resnapshot. Warn well before that, and
+        # before the guard's own low-headroom advisory (<256 GiB or <20%).
+        expr: >
+          node_filesystem_avail_bytes{host="primary",mountpoint="/"} < 320 * 1024 * 1024 * 1024
+          or (
+            node_filesystem_avail_bytes{host="primary",mountpoint="/"}
+            and node_filesystem_avail_bytes{host="primary",mountpoint="/"} / node_filesystem_size_bytes{host="primary",mountpoint="/"} < 0.25
+          )
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "Main server disk getting close to the Ask feed limits"
+          summary: "The main server's database disk has {{ $value | humanize1024 }}B free."
+          impact: "Below 256 GiB or 20% free the Ask analytics feed guard starts warning, and in an emergency (under 64 GiB or 5%) it drops the feed, which then needs a rebuild of several hours."
+          action: "Free space on the main server before it drops further (old node backups, logs), and keep large maintenance backups off the database disk."
       - alert: DiskSpaceCritical
         expr: >
           node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs",mountpoint!~"/boot.*|/snap.*"}
