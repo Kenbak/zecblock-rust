@@ -21,6 +21,45 @@ pub(crate) fn miner_address_candidate(address: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Block writes at or above this duration log their phase breakdown at info
+/// level (2 s, under a tenth of the 25-second block interval).
+const SLOW_BLOCK_WRITE_US: u64 = 2_000_000;
+
+/// Upper bound on address-summary advisory locks one transaction takes.
+/// It must stay a power of two (the bucket is a bit mask) and well below
+/// PostgreSQL's shared lock table, which is about
+/// `max_locks_per_transaction × (max_connections + max_prepared_transactions)`
+/// entries (6,400 on testnet and 12,800 on mainnet at the default of 64),
+/// with room for several concurrent writers and ordinary relation locks.
+pub(crate) const ADDRESS_LOCK_BUCKETS: u32 = 1024;
+const _: () = assert!(ADDRESS_LOCK_BUCKETS.is_power_of_two());
+
+/// Stable bucket for one address: the first four bytes of SHA-256(address),
+/// masked to `ADDRESS_LOCK_BUCKETS`. It is independent of the PostgreSQL and
+/// Rust versions, so every writer binary maps an address to the same bucket.
+pub(crate) fn address_lock_bucket(address: &str) -> i32 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(address.as_bytes());
+    let prefix = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    // Masked to < ADDRESS_LOCK_BUCKETS (1024), so it always fits in i32.
+    (prefix & (ADDRESS_LOCK_BUCKETS - 1)) as i32
+}
+
+/// Distinct lock buckets for `addresses`, sorted ascending. The result has at
+/// most `ADDRESS_LOCK_BUCKETS` entries for any input, so the lock count never
+/// grows with block size.
+pub(crate) fn address_lock_buckets(addresses: &[&str]) -> Vec<i32> {
+    let mut seen = [false; ADDRESS_LOCK_BUCKETS as usize];
+    for address in addresses {
+        // address_lock_bucket returns 0..ADDRESS_LOCK_BUCKETS.
+        seen[address_lock_bucket(address) as usize] = true;
+    }
+    seen.iter()
+        .enumerate()
+        .filter_map(|(bucket, used)| used.then_some(bucket as i32))
+        .collect()
+}
+
 /// Sum of non-coinbase fees for one block. `Ok(None)` when any non-coinbase
 /// fee is unknown: a partial sum would be published as a false total.
 pub fn block_total_fees(transactions: &[Transaction]) -> Result<Option<i64>, &'static str> {
@@ -110,10 +149,10 @@ pub struct PostgresWriter {
 
 impl PostgresWriter {
     pub(crate) const BLOCK_WRITE_LOCK: i64 = 0x4349_5048_4552;
-    // Namespace for per-address advisory locks taken in update_addresses_for_block.
-    // Serializes concurrent writers (e.g. parallel backfill workers at different
-    // heights) that touch the same address, without affecting writers touching
-    // disjoint addresses. See update_addresses_for_block for the full rationale.
+    // Namespace for the bounded address-bucket advisory locks taken in
+    // lock_addresses_for_write. Serializes concurrent writers (e.g. parallel
+    // backfill workers at different heights) whose addresses share a bucket.
+    // See lock_addresses_for_write for the full rationale.
     const ADDRESS_LOCK_NAMESPACE: i32 = 0x4144_4452; // 'ADDR'
     /// Connect to PostgreSQL
     pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
@@ -756,21 +795,34 @@ impl PostgresWriter {
         metrics.commit_us = commit_start.elapsed().as_micros() as u64;
         metrics.total_us = total_start.elapsed().as_micros() as u64;
 
-        tracing::debug!(
-            height,
-            transactions = count,
-            flows = flow_count,
-            replay = metrics.replay,
-            metadata_us = metrics.metadata_us,
-            transaction_data_us = metrics.transaction_data_us,
-            pubkey_exposures_us = metrics.pubkey_exposures_us,
-            spent_marking_us = metrics.spent_marking_us,
-            flows_us = metrics.flows_us,
-            address_summaries_us = metrics.address_summaries_us,
-            commit_us = metrics.commit_us,
-            total_us = metrics.total_us,
-            "committed indexed block"
-        );
+        // Slow blocks log their phase breakdown at info level so production
+        // shows where the time went without enabling debug logging. With
+        // 25-second block spacing, a write that approaches the interval is
+        // an early warning that the indexer could fall behind.
+        macro_rules! log_block_write {
+            ($level:ident, $message:literal) => {
+                tracing::$level!(
+                    height,
+                    transactions = count,
+                    flows = flow_count,
+                    replay = metrics.replay,
+                    metadata_us = metrics.metadata_us,
+                    transaction_data_us = metrics.transaction_data_us,
+                    pubkey_exposures_us = metrics.pubkey_exposures_us,
+                    spent_marking_us = metrics.spent_marking_us,
+                    flows_us = metrics.flows_us,
+                    address_summaries_us = metrics.address_summaries_us,
+                    commit_us = metrics.commit_us,
+                    total_us = metrics.total_us,
+                    $message
+                )
+            };
+        }
+        if metrics.total_us >= SLOW_BLOCK_WRITE_US {
+            log_block_write!(info, "slow indexed block write");
+        } else {
+            log_block_write!(debug, "committed indexed block");
+        }
 
         Ok(BlockWriteResult {
             transaction_count: count,
@@ -1228,34 +1280,48 @@ impl PostgresWriter {
         Ok(())
     }
 
-    /// Acquires a per-address, xact-scoped advisory lock for every address in
-    /// `addresses` (which must already be sorted and deduped), in that same
-    /// sorted order. Concurrent transactions with overlapping address sets
-    /// therefore always acquire in the same relative order (no deadlock),
-    /// and whichever transaction acquires a given address's lock second is
-    /// guaranteed to see the first transaction's fully committed writes to
-    /// that address (the lock is xact-scoped, so it cannot be acquired until
-    /// the holder commits or rolls back). Disjoint address sets stay fully
-    /// parallel — this is not a substitute for the plain relative `UPDATE
-    /// balance = balance + delta` pattern's own safety on the fast path;
-    /// it exists to prevent a concurrent REPLAY (absolute recompute) from
-    /// interleaving unsafely with either a delta apply or another replay on
-    /// the same address. See apply_address_deltas_for_new_block and
-    /// update_addresses_for_block for how each side uses it.
+    /// Serializes address-summary writers that touch the same address.
+    ///
+    /// Every address maps to one of [`ADDRESS_LOCK_BUCKETS`] fixed buckets, and
+    /// the transaction takes one xact-scoped advisory lock per distinct bucket,
+    /// in ascending bucket order. Two writers touching the same address always
+    /// share that address's bucket, so the second waits until the first
+    /// commits or rolls back and then sees its committed summary. Ascending
+    /// order on a single key space means overlapping writers cannot deadlock
+    /// on these locks.
+    ///
+    /// The lock count per transaction is at most `ADDRESS_LOCK_BUCKETS`,
+    /// whatever the block contains. The previous one-lock-per-address design
+    /// needed 23,401 locks for testnet block 4,668,279 and exhausted
+    /// PostgreSQL's shared lock table (`out of shared memory`), stalling the
+    /// indexer on that block. The price of the bound is false sharing:
+    /// unrelated addresses in one bucket also serialize, which only matters
+    /// for concurrent writers (parallel backfill) and is visible only on
+    /// address-heavy blocks.
+    ///
+    /// This does not replace the relative `UPDATE balance = balance + delta`
+    /// pattern's own row-lock safety on the fast path. It exists so a REPLAY
+    /// (absolute recompute) cannot interleave unsafely with a delta apply or
+    /// another replay on the same address. See apply_address_deltas_for_new_block
+    /// and update_addresses_for_block for how each side uses it.
     async fn lock_addresses_for_write(
         &self,
         db_tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         addresses: &[&str],
     ) -> Result<(), sqlx::Error> {
-        if addresses.is_empty() {
+        let buckets = address_lock_buckets(addresses);
+        if buckets.is_empty() {
             return Ok(());
         }
+        // `buckets` is sorted and the ORDER BY keeps acquisition ascending;
+        // both agree, so lock order holds however the planner evaluates it.
         sqlx::query(
-            "SELECT pg_advisory_xact_lock($1, hashtext(addr)) \
-             FROM unnest($2::text[]) AS addr ORDER BY addr",
+            "SELECT pg_advisory_xact_lock($1, bucket) \
+             FROM unnest($2::int4[]) WITH ORDINALITY AS b(bucket, position) \
+             ORDER BY position",
         )
         .bind(Self::ADDRESS_LOCK_NAMESPACE)
-        .bind(addresses)
+        .bind(&buckets)
         .execute(&mut **db_tx)
         .await?;
         Ok(())
@@ -2078,6 +2144,87 @@ mod integrity_write_tests {
                 .as_deref(),
             Some("100")
         );
+        writer.pool.close().await;
+    }
+
+    #[test]
+    fn address_lock_bucket_is_pinned_and_in_range() {
+        use super::{address_lock_bucket, ADDRESS_LOCK_BUCKETS};
+        // Pinned values: changing the mapping would let an old and a new
+        // writer binary stop excluding each other, so it must be deliberate.
+        assert_eq!(
+            address_lock_bucket("tmXF5xr8pd4Rvr1WFCDWtjMeNkcUPvSMoNC"),
+            5
+        );
+        assert_eq!(
+            address_lock_bucket("t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs"),
+            638
+        );
+        assert_eq!(address_lock_bucket(""), 66);
+        for index in 0..10_000 {
+            let bucket = address_lock_bucket(&format!("tmBUCKET{index}"));
+            assert!((0..ADDRESS_LOCK_BUCKETS as i32).contains(&bucket));
+        }
+    }
+
+    #[test]
+    fn address_lock_buckets_are_bounded_sorted_and_distinct() {
+        use super::{address_lock_bucket, address_lock_buckets, ADDRESS_LOCK_BUCKETS};
+        assert!(address_lock_buckets(&[]).is_empty());
+        let one = address_lock_buckets(&["tmONE", "tmONE"]);
+        assert_eq!(one, vec![address_lock_bucket("tmONE")]);
+
+        // More distinct addresses than a 2 MB block can reference.
+        let owned: Vec<String> = (0..60_000)
+            .map(|index| format!("tmMAX{index:06}"))
+            .collect();
+        let addresses: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let buckets = address_lock_buckets(&addresses);
+        assert!(buckets.len() <= ADDRESS_LOCK_BUCKETS as usize);
+        assert_eq!(buckets.len(), ADDRESS_LOCK_BUCKETS as usize);
+        assert!(buckets.windows(2).all(|pair| pair[0] < pair[1]));
+        // Every address's bucket is in the locked set.
+        for address in &addresses {
+            assert!(buckets.binary_search(&address_lock_bucket(address)).is_ok());
+        }
+    }
+
+    /// Regression for testnet block 4,668,279: locking far more addresses than
+    /// PostgreSQL's shared lock table holds must succeed and take at most
+    /// ADDRESS_LOCK_BUCKETS advisory locks.
+    #[tokio::test]
+    async fn address_locks_stay_bounded_for_any_address_count() {
+        let Ok(database_url) = std::env::var("DATABASE_URL") else {
+            eprintln!("Skipping bounded address-lock test: DATABASE_URL is not set");
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+            .expect("connect bounded-lock test");
+        let writer = super::PostgresWriter { pool };
+        let owned: Vec<String> = (0..60_000)
+            .map(|index| format!("tmLOCK{index:06}"))
+            .collect();
+        let addresses: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut db_tx = writer.pool.begin().await.unwrap();
+        writer
+            .lock_addresses_for_write(&mut db_tx, &addresses)
+            .await
+            .expect("bounded address locks must not exhaust the lock table");
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()",
+        )
+        .fetch_one(&mut *db_tx)
+        .await
+        .unwrap();
+        assert!(held > 0);
+        assert!(
+            held <= super::ADDRESS_LOCK_BUCKETS as i64,
+            "held {held} advisory locks"
+        );
+        db_tx.rollback().await.unwrap();
         writer.pool.close().await;
     }
 
