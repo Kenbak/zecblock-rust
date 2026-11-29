@@ -420,3 +420,33 @@ tests:
       - eval_time: 12m
         alertname: AskFeedGuardHeadroomLow
         exp_alerts: []
+
+  - name: census crawler reporting empty snapshots warns after an hour
+    interval: 5m
+    input_series:
+      - series: 'zecblock_census_gossip_edges{instance="10.77.0.1:9100",host="primary",collector_source="direct-syd1",network="mainnet"}'
+        values: '0x20'
+      - series: 'zecblock_census_gossip_age_seconds{instance="10.77.0.1:9100",host="primary",collector_source="direct-syd1",network="mainnet"}'
+        values: '60x20'
+      # A healthy vantage, and a stale one (CensusGossipStale covers that), never fire it.
+      - series: 'zecblock_census_gossip_edges{instance="10.77.0.1:9100",host="primary",collector_source="direct",network="mainnet"}'
+        values: '546x20'
+      - series: 'zecblock_census_gossip_age_seconds{instance="10.77.0.1:9100",host="primary",collector_source="direct",network="mainnet"}'
+        values: '60x20'
+      - series: 'zecblock_census_gossip_edges{instance="10.77.0.1:9100",host="primary",collector_source="tor",network="mainnet"}'
+        values: '0x20'
+      - series: 'zecblock_census_gossip_age_seconds{instance="10.77.0.1:9100",host="primary",collector_source="tor",network="mainnet"}'
+        values: '5000x20'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: CensusGossipEmpty
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CensusGossipEmpty
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary, collector_source: direct-syd1, network: mainnet}
+            exp_annotations:
+              title: "Node map crawler finds no peers"
+              summary: "The direct-syd1 node-map crawler has reported no peer connections for an hour."
+              impact: "The node map and node counts miss everything this crawler would see, so node totals drop."
+              action: "Check that crawler's log for refused or reset connections; after a network upgrade it usually needs the new protocol version."

@@ -454,6 +454,19 @@ groups:
           summary: "The node-map crawler has not sent new data for {{ $value | humanizeDuration }}."
           impact: "The node map on the website will slowly go stale."
           action: "Check the crawler service on that server is running."
+      - alert: CensusGossipEmpty
+        # A vantage can keep reporting fresh snapshots with no peers in them
+        # (2026-11-13 to 11-29: the regional crawlers still spoke protocol 170160
+        # after NU7 and every peer reset them). Restarts briefly report 0, so
+        # require an hour of empty, still-fresh snapshots.
+        expr: zecblock_census_gossip_edges == 0 and on(collector_source, instance) zecblock_census_gossip_age_seconds < 1200
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          title: "Node map crawler finds no peers"
+          summary: "The {{ $labels.collector_source }} node-map crawler has reported no peer connections for an hour."
+          impact: "The node map and node counts miss everything this crawler would see, so node totals drop."
+          action: "Check that crawler's log for refused or reset connections; after a network upgrade it usually needs the new protocol version."
       - alert: CensusGossipTruncated
         expr: zecblock_census_gossip_truncated == 1
         for: 1h
