@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::db::ZebraState;
+use crate::db::{BlockCache, BlockSource};
 
 /// Compare Rust parsing with existing PostgreSQL data
 pub(crate) async fn compare_with_postgres(
@@ -31,8 +31,10 @@ pub(crate) async fn compare_with_postgres(
 
     println!("✅ Connected to PostgreSQL");
 
-    // Open RocksDB
-    let zebra = ZebraState::open(config)?;
+    // Blocks come from the node (or a pre-v32 RocksDB); see `block_source`.
+    let source = BlockSource::open(config)?;
+    let mut cache = BlockCache::new(&source);
+    let mut source_errors: Vec<String> = Vec::new();
 
     // Get sample transactions from PostgreSQL
     let query = r#"
@@ -79,22 +81,20 @@ pub(crate) async fn compare_with_postgres(
         let height = pg_height as u32;
         let tx_index = pg_tx_index.unwrap_or(0) as u16;
 
-        // Parse from RocksDB
-        let raw = match zebra.get_transaction_by_loc(height, tx_index) {
-            Ok(r) => r,
+        let (block_hash, raw) = match cache.transaction(height, tx_index).await {
+            Ok(found) => found,
             Err(e) => {
-                println!("⚠️  {}:{} - RocksDB error: {}", height, tx_index, e);
+                println!("❌ {}:{} - block source error: {}", height, tx_index, e);
+                source_errors.push(format!("{height}:{tx_index}: {e}"));
                 continue;
             }
         };
 
-        let block_hash =
-            crate::util::display_hash(&zebra.get_block_hash(height).unwrap_or([0u8; 32]));
-
         let rust_tx = match TransactionParser::parse(&raw, height, &block_hash, config.network) {
             Ok(tx) => tx,
             Err(e) => {
-                println!("⚠️  {}:{} - Parse error: {}", height, tx_index, e);
+                println!("❌ {}:{} - Parse error: {}", height, tx_index, e);
+                source_errors.push(format!("{height}:{tx_index}: parse error: {e}"));
                 continue;
             }
         };
@@ -260,13 +260,14 @@ pub(crate) async fn compare_with_postgres(
 
         let height = pg_height as u32;
 
-        // Get from RocksDB
-        let rust_hash = match zebra.get_block_hash(height) {
-            Ok(h) => crate::util::display_hash(&h),
-            Err(_) => continue,
+        let (rust_hash, rust_tx_count) = match cache.block(height).await {
+            Ok(block) => (block.hash.clone(), block.transactions.len()),
+            Err(e) => {
+                println!("❌ Block {} - block source error: {}", height, e);
+                source_errors.push(format!("block {height}: {e}"));
+                continue;
+            }
         };
-
-        let rust_tx_count = zebra.get_block_tx_count(height).unwrap_or(0);
 
         block_total += 1;
         let mut diffs: Vec<String> = Vec::new();
@@ -336,18 +337,20 @@ pub(crate) async fn compare_with_postgres(
         let height = pg_height as u32;
         let tx_index = pg_tx_index.unwrap_or(0) as u16;
 
-        // Parse from RocksDB
-        let raw = match zebra.get_transaction_by_loc(height, tx_index) {
-            Ok(r) => r,
-            Err(_) => continue,
+        let (block_hash, raw) = match cache.transaction(height, tx_index).await {
+            Ok(found) => found,
+            Err(e) => {
+                source_errors.push(format!("{height}:{tx_index}: {e}"));
+                continue;
+            }
         };
-
-        let block_hash =
-            crate::util::display_hash(&zebra.get_block_hash(height).unwrap_or([0u8; 32]));
 
         let rust_tx = match TransactionParser::parse(&raw, height, &block_hash, config.network) {
             Ok(tx) => tx,
-            Err(_) => continue,
+            Err(e) => {
+                source_errors.push(format!("{height}:{tx_index}: parse error: {e}"));
+                continue;
+            }
         };
 
         // Find the matching vout
@@ -444,6 +447,19 @@ pub(crate) async fn compare_with_postgres(
     }
 
     println!("════════════════════════════════════════════════════════════");
+
+    if !source_errors.is_empty() {
+        for error in source_errors.iter().take(5) {
+            println!("   ❌ {}", error);
+        }
+        return Err(format!(
+            "{} row(s) could not be read from the block source",
+            source_errors.len()
+        ));
+    }
+    if !all_match {
+        return Err("indexed data differs from the block source".to_string());
+    }
 
     Ok(())
 }

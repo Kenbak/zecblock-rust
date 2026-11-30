@@ -53,7 +53,49 @@ pub struct Config {
 
     /// Opt-in filesystem-only candidate capture. Never changes canonical/orphan DB rows.
     pub orphan_capture_path: Option<PathBuf>,
+
+    /// Where offline tools (backfill, repair, benchmark, ...) read block bodies.
+    pub block_source: BlockSourceKind,
+
+    /// Node JSON-RPC requests one offline tool keeps in flight.
+    pub rpc_concurrency: usize,
 }
+
+/// Where offline tools read block bodies from.
+///
+/// Zakura 1.9.0 (state format v32) moved finalized transaction bodies out of
+/// RocksDB into `static_files/`, so the RocksDB body path only works on older
+/// state directories. Live mode is unaffected: it always reads bodies over
+/// RPC/gRPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockSourceKind {
+    /// RocksDB on a pre-v32 state directory, otherwise node RPC.
+    Auto,
+    /// The node's JSON-RPC (`getblock`), checked against the header.
+    Rpc,
+    /// Zakura's RocksDB directly. Refused on a v32 state directory.
+    Rocksdb,
+}
+
+impl std::str::FromStr for BlockSourceKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "rpc" => Ok(Self::Rpc),
+            "rocksdb" | "rocks" => Ok(Self::Rocksdb),
+            other => Err(format!(
+                "unknown block source {other:?}; expected auto, rpc or rocksdb"
+            )),
+        }
+    }
+}
+
+/// Default node RPC requests in flight for one offline tool.
+pub const DEFAULT_RPC_CONCURRENCY: usize = 4;
+/// Upper bound on node RPC requests in flight for one offline tool.
+pub const MAX_RPC_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -79,6 +121,8 @@ impl Default for Config {
             block_spool_path: PathBuf::from("/var/lib/cipherscan-indexer/block-spool"),
             live_pipeline_capacity: 4,
             orphan_capture_path: None,
+            block_source: BlockSourceKind::Auto,
+            rpc_concurrency: DEFAULT_RPC_CONCURRENCY,
         }
     }
 }
@@ -184,6 +228,18 @@ impl Config {
                 .map(PathBuf::from);
         }
 
+        if let Ok(value) = env::var("INDEXER_BLOCK_SOURCE") {
+            match value.parse() {
+                Ok(kind) => config.block_source = kind,
+                Err(error) => tracing::warn!(%error, "ignoring INDEXER_BLOCK_SOURCE"),
+            }
+        }
+        if let Ok(value) = env::var("INDEXER_RPC_CONCURRENCY") {
+            if let Ok(concurrency) = value.parse::<usize>() {
+                config.rpc_concurrency = concurrency.clamp(1, MAX_RPC_CONCURRENCY);
+            }
+        }
+
         config
     }
 
@@ -206,5 +262,15 @@ mod tests {
         assert_eq!(config.network, Network::Mainnet);
         assert_eq!(config.batch_size, 1000);
         assert!(config.orphan_capture_path.is_none());
+        assert_eq!(config.block_source, BlockSourceKind::Auto);
+        assert_eq!(config.rpc_concurrency, DEFAULT_RPC_CONCURRENCY);
+    }
+
+    #[test]
+    fn block_source_names_parse() {
+        assert_eq!("auto".parse(), Ok(BlockSourceKind::Auto));
+        assert_eq!(" RPC ".parse(), Ok(BlockSourceKind::Rpc));
+        assert_eq!("rocksdb".parse(), Ok(BlockSourceKind::Rocksdb));
+        assert!("static".parse::<BlockSourceKind>().is_err());
     }
 }

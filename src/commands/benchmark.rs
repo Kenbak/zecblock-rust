@@ -1,6 +1,7 @@
 //! NU7 capacity benchmark harness
 //!
-//! Replays immutable blocks from RocksDB into an isolated PostgreSQL database,
+//! Replays immutable blocks from the block source (node RPC, or RocksDB on a
+//! pre-v32 Zakura state) into an isolated PostgreSQL database,
 //! recording per-stage timings: source read, decode/parse, prevout resolution,
 //! SQL write, and end-to-end latency.
 //!
@@ -9,10 +10,11 @@
 //! exposures, and shielded-flow classification — not a compact-only subset.
 
 use crate::config::Config;
-use crate::db::{PostgresWriter, ZebraState};
+use crate::db::{BlockSource, PostgresWriter};
 use crate::indexer::TransactionParser;
 use crate::models::ShieldedFlow;
 use sqlx::Row;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Accumulated per-stage timing breakdown.
@@ -156,17 +158,18 @@ async fn wal_bytes_since(writer: &PostgresWriter, start_lsn: &str) -> Result<u64
     u64::try_from(bytes).map_err(|_| format!("PostgreSQL returned negative WAL growth: {bytes}"))
 }
 
-/// Index a range of blocks from RocksDB into PostgreSQL and collect timings.
+/// Index a range of blocks from the block source into PostgreSQL and collect
+/// timings. Blocks are prefetched up to the source's concurrency; `source_read`
+/// is the time spent waiting for the next block.
 async fn run_benchmark_pass(
     config: &Config,
+    source: &Arc<BlockSource>,
     db_url: &str,
     from: u32,
     to: u32,
     parse_only: bool,
     quiet: bool,
 ) -> Result<RunSummary, String> {
-    let zebra = ZebraState::open(config)?;
-
     let writer = if !parse_only {
         Some(
             PostgresWriter::connect(db_url)
@@ -193,19 +196,28 @@ async fn run_benchmark_pass(
     let mut total_bytes = 0u64;
     let mut cumulative = StageTimings::default();
     let mut per_block: Vec<BlockMetrics> = Vec::with_capacity(block_count as usize);
+    let mut blocks = source.blocks(from, to);
 
     for height in from..=to {
         let block_start = Instant::now();
         let mut stages = StageTimings::default();
 
-        // Stage 1: Source read (RocksDB)
+        // Stage 1: Source read (wait for the next prefetched block)
         let read_start = Instant::now();
-        let hash_bytes = zebra.get_block_hash(height)?;
-        let block_hash = crate::util::display_hash(&hash_bytes);
-        let raw_txs = zebra.iter_block_transactions(height)?;
-        let header = zebra
-            .get_block_header(height)
-            .map_err(|e| format!("Header error at {}: {}", height, e))?;
+        let block = match blocks.recv().await {
+            Some(Ok(block)) if block.height == height => block,
+            Some(Ok(block)) => {
+                return Err(format!(
+                    "block source returned height {} while {height} was expected",
+                    block.height
+                ))
+            }
+            Some(Err(e)) => return Err(format!("Block source error at {height}: {e}")),
+            None => return Err(format!("Block source stopped before {height}")),
+        };
+        let block_hash = block.hash.clone();
+        let header = block.header.clone();
+        let raw_txs = block.transactions;
         let block_bytes: u64 = raw_txs.iter().map(|(_, raw)| raw.len() as u64).sum();
         stages.source_read_us = read_start.elapsed().as_micros() as u64;
 
@@ -221,7 +233,9 @@ async fn run_benchmark_pass(
 
         // Stage 3: Prevout resolution
         let prevout_start = Instant::now();
-        TransactionParser::resolve_block_inputs(&mut transactions, &zebra)
+        source
+            .resolve_inputs(writer.as_ref(), &mut transactions, config.network)
+            .await
             .map_err(|e| format!("Input resolution failed at {}: {}", height, e))?;
         stages.prevout_us = prevout_start.elapsed().as_micros() as u64;
 
@@ -375,6 +389,8 @@ pub(crate) async fn run_benchmark(
         .and_then(|count| count.checked_add(1))
         .ok_or_else(|| format!("Invalid benchmark range: {from_height}..={to_height}"))?;
 
+    let source = Arc::new(BlockSource::open(config)?);
+
     if !json_output {
         println!("================================================================");
         println!("  CipherScan NU7 Capacity Benchmark");
@@ -400,7 +416,7 @@ pub(crate) async fn run_benchmark(
             println!("               addresses, spent marking, pubkey exposures,");
             println!("               shielded flows)");
         }
-        println!("  Source:      RocksDB direct read (Zebra/Zakura state)");
+        println!("  Source:      {}", source.describe());
         println!("  Git commit:  {}", env!("CIPHERSCAN_GIT_SHA"));
         println!(
             "  Platform:    {}-{}",
@@ -410,7 +426,7 @@ pub(crate) async fn run_benchmark(
         println!();
     }
 
-    // Warmup pass: exercise RocksDB page cache and PostgreSQL connection pool
+    // Warmup pass: exercise the source's caches and PostgreSQL connection pool
     if warmup_blocks > 0 && from_height >= warmup_blocks {
         let warmup_from = from_height.saturating_sub(warmup_blocks);
         let warmup_to = from_height - 1;
@@ -422,6 +438,7 @@ pub(crate) async fn run_benchmark(
         }
         run_benchmark_pass(
             config,
+            &source,
             db_url,
             warmup_from,
             warmup_to,
@@ -443,6 +460,7 @@ pub(crate) async fn run_benchmark(
     }
     let result = run_benchmark_pass(
         config,
+        &source,
         db_url,
         from_height,
         to_height,
@@ -452,7 +470,13 @@ pub(crate) async fn run_benchmark(
     .await?;
 
     if json_output {
-        print_json_summary(&result, from_height, to_height, parse_only);
+        print_json_summary(
+            &result,
+            from_height,
+            to_height,
+            parse_only,
+            &source.describe(),
+        );
     } else {
         print_human_summary(&result, from_height, to_height, parse_only);
     }
@@ -600,7 +624,7 @@ fn print_human_summary(r: &RunSummary, from: u32, to: u32, parse_only: bool) {
     println!("================================================================");
 }
 
-fn print_json_summary(r: &RunSummary, from: u32, to: u32, parse_only: bool) {
+fn print_json_summary(r: &RunSummary, from: u32, to: u32, parse_only: bool, block_source: &str) {
     let total_us = r.stages.source_read_us
         + r.stages.parse_us
         + r.stages.prevout_us
@@ -619,6 +643,7 @@ fn print_json_summary(r: &RunSummary, from: u32, to: u32, parse_only: bool) {
             },
             "range": { "from": from, "to": to },
             "parse_only": parse_only,
+            "block_source": block_source,
             "workload": if parse_only { "parse_and_prevout" } else { "full_explorer" },
             "counts": {
                 "blocks": r.blocks,

@@ -50,6 +50,14 @@ NETWORK=mainnet
 # Optional: Zebra gRPC for instant live notifications
 ZEBRA_GRPC_URL=http://127.0.0.1:8230
 
+# Offline tools (backfill, repair, verify, compare, validate, benchmark,
+# block/tx, backfill-metadata, backfill-scripts): where block bodies come from.
+# auto (default) = RocksDB on a pre-v32 Zakura state, node JSON-RPC otherwise;
+# rpc; or rocksdb (refused on a v32 state). Also --block-source.
+INDEXER_BLOCK_SOURCE=auto
+# Node RPC requests one tool keeps in flight (1-16, default 4)
+INDEXER_RPC_CONCURRENCY=4
+
 # Optional: Telegram alerting for health checks
 TELEGRAM_BOT_TOKEN=YOUR_BOT_TOKEN
 TELEGRAM_CHAT_ID=YOUR_CHAT_ID
@@ -95,7 +103,8 @@ INDEXER_HEALTH_TIMEOUT_SECONDS=45
 ./target/release/cipherscan-indexer backfill --from 3000000 --to 3100000
 
 # After a backfill: fetch block tree roots from the node (needs JSON-RPC).
-# RocksDB backfill does not write them; live mode does. Resumable.
+# Backfill writes Sapling/Orchard roots from the RPC source but never the
+# Ironwood root (RocksDB backfill writes none); live mode does. Resumable.
 ./target/release/cipherscan-indexer backfill-block-roots
 
 # Recompute block sizes from stored transactions (preview first)
@@ -265,6 +274,14 @@ Benchmarks on AMD EPYC (8 cores, 32GB RAM, NVMe SSD):
 
 ### "RocksDB: Invalid argument"
 Zebra is still running. Stop Zebra or wait for it to release the lock.
+
+### "refusing to read block bodies from RocksDB"
+Zakura 1.9.0 (state format v32) stores transaction bodies in `static_files/`,
+outside RocksDB, so RocksDB returns blocks with no transactions. The offline
+tools refuse that path and read bodies from the node's JSON-RPC instead
+(`INDEXER_BLOCK_SOURCE=auto` or `rpc`; needs `ZEBRA_RPC_URL` and
+`ZEBRA_RPC_COOKIE_FILE`). Every block, from either source, must match its
+header's merkle root and, over RPC, the node's own transaction list.
 
 ### "column family not found"
 The Zebra state version may be different. Check `ZEBRA_STATE_PATH` points to the correct version (e.g., `v29` for Zakura 1.5.0).

@@ -1,5 +1,6 @@
 use crate::config::Config;
-use crate::db::ZebraState;
+use crate::db::BlockSource;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Full validation: index into test DB, compare with prod, benchmark
@@ -11,7 +12,6 @@ pub(crate) async fn validate_full(
     to_height: u32,
 ) -> Result<(), String> {
     use crate::db::PostgresWriter;
-    use crate::indexer::TransactionParser;
     use crate::models::ShieldedFlow;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::Row;
@@ -36,7 +36,7 @@ pub(crate) async fn validate_full(
     println!("📝 STEP 1: Index {} blocks with Rust indexer", block_count);
     println!("────────────────────────────────────────────────────────────");
 
-    let zebra = ZebraState::open(config)?;
+    let source = Arc::new(BlockSource::open(config)?);
     let test_writer = PostgresWriter::connect(test_db_url)
         .await
         .map_err(|e| format!("Failed to connect to test DB: {}", e))?;
@@ -47,23 +47,26 @@ pub(crate) async fn validate_full(
     let mut rust_tx_count = 0u64;
     let mut rust_flow_count = 0u64;
 
+    let mut blocks = source.blocks(from_height, to_height);
     for height in from_height..=to_height {
-        // Get block hash
-        let hash_bytes = zebra.get_block_hash(height)?;
-        let block_hash = crate::util::display_hash(&hash_bytes);
-
-        // Get all transactions
-        let raw_txs = zebra.iter_block_transactions(height)?;
-        let mut transactions = Vec::with_capacity(raw_txs.len());
+        let block = match blocks.recv().await {
+            Some(Ok(block)) if block.height == height => block,
+            Some(Ok(block)) => {
+                return Err(format!(
+                    "block source returned height {} while {height} was expected",
+                    block.height
+                ))
+            }
+            Some(Err(e)) => return Err(format!("Block source error at {height}: {e}")),
+            None => return Err(format!("Block source stopped before {height}")),
+        };
+        let block_hash = block.hash.clone();
+        let mut transactions = block.parse(config.network)?;
+        rust_tx_count += transactions.len() as u64;
         let mut all_flows = Vec::new();
-
-        for (tx_index, raw) in &raw_txs {
-            let tx = TransactionParser::parse(raw, height, &block_hash, config.network)
-                .map_err(|e| format!("Parse error at {height}:{tx_index}: {e}"))?;
-            transactions.push(tx);
-            rust_tx_count += 1;
-        }
-        TransactionParser::resolve_block_inputs(&mut transactions, &zebra)
+        source
+            .resolve_inputs(Some(&test_writer), &mut transactions, config.network)
+            .await
             .map_err(|e| format!("Input resolution failed at {height}: {e}"))?;
         for transaction in &transactions {
             let flows = ShieldedFlow::from_transaction(transaction);
@@ -71,10 +74,7 @@ pub(crate) async fn validate_full(
             all_flows.extend(flows);
         }
 
-        // Get block header for timestamp and other fields
-        let header = zebra
-            .get_block_header(height)
-            .map_err(|e| format!("Header error at {}: {}", height, e))?;
+        let header = block.header;
         let block_time = header.time;
 
         // Write the block bundle atomically so verification matches the production indexer path.
