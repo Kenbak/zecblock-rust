@@ -43,6 +43,24 @@ set -a
 source "$ROOT/.env"
 set +a
 
+# On a Zakura v32 state (1.9.0+) block bodies come from the node's JSON-RPC,
+# not RocksDB. Split one node-wide budget of in-flight requests across the
+# workers so a parallel backfill cannot flood the node that live mode and the
+# public API also use.
+readonly NODE_RPC_BUDGET="${NODE_RPC_BUDGET:-16}"
+if [[ "${INDEXER_BLOCK_SOURCE:-auto}" != "rocksdb" ]]; then
+  per_worker=$((NODE_RPC_BUDGET / WORKERS))
+  if (( per_worker < 1 )); then
+    echo "WORKERS=$WORKERS exceeds NODE_RPC_BUDGET=$NODE_RPC_BUDGET node RPC requests; lower WORKERS" >&2
+    exit 2
+  fi
+  if (( per_worker > 16 )); then
+    per_worker=16
+  fi
+  export INDEXER_RPC_CONCURRENCY="$per_worker"
+  echo "Node RPC budget: $WORKERS workers x $INDEXER_RPC_CONCURRENCY requests (budget $NODE_RPC_BUDGET)"
+fi
+
 mkdir -p "$LOG_DIR"
 ranges_file="$(mktemp)"
 trap 'rm -f "$ranges_file"' EXIT

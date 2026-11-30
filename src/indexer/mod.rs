@@ -7,7 +7,7 @@ mod transactions;
 pub use transactions::TransactionParser;
 
 use crate::config::Config;
-use crate::db::{BlockSpool, PostgresWriter, ZebraState};
+use crate::db::{BlockSource, BlockSpool, PostgresWriter, SourcedBlock, ZebraState};
 use crate::models::ShieldedFlow;
 use crate::util::unix_timestamp_secs;
 use std::collections::HashMap;
@@ -66,7 +66,7 @@ fn checkpoint_progress_height(
 /// Main indexer orchestrator
 pub struct Indexer {
     config: Config,
-    zebra: ZebraState,
+    zebra: Arc<ZebraState>,
     postgres: PostgresWriter,
     block_spool: BlockSpool,
 }
@@ -81,7 +81,7 @@ impl Indexer {
     ];
     /// Create new indexer
     pub async fn new(config: Config) -> Result<Self, String> {
-        let zebra = ZebraState::open(&config)?;
+        let zebra = Arc::new(ZebraState::open(&config)?);
         let postgres = PostgresWriter::connect(&config.database_url)
             .await
             .map_err(|e| format!("PostgreSQL error: {}", e))?;
@@ -326,30 +326,19 @@ impl Indexer {
         Ok(Some(fork_height.saturating_sub(1)))
     }
 
-    /// Index a single block and all its transactions
-    async fn index_block(&self, height: u32) -> Result<(u32, u32), String> {
-        let hash_bytes = self.zebra.get_block_hash(height)?;
-        let block_hash = crate::util::display_hash(&hash_bytes);
-
-        // Get block header for timestamp and other fields
-        let header = self.zebra.get_block_header(height)?;
-        let block_time = header.time;
-
-        // Get all transactions in block
-        let raw_txs = self.zebra.iter_block_transactions(height)?;
-        let tx_count = raw_txs.len() as u32;
-
-        // Parse all transactions
-        let mut transactions = Vec::with_capacity(raw_txs.len());
-        let mut flows = Vec::new();
-
-        for (tx_index, raw) in &raw_txs {
-            let tx = TransactionParser::parse(raw, height, &block_hash, self.config.network)
-                .map_err(|e| format!("Failed to parse tx {}:{}: {}", height, tx_index, e))?;
-            transactions.push(tx);
-        }
-        TransactionParser::resolve_block_inputs(&mut transactions, &self.zebra)
+    /// Index one block from an offline source and all its transactions.
+    async fn index_sourced_block(
+        &self,
+        source: &BlockSource,
+        block: SourcedBlock,
+    ) -> Result<(u32, u32), String> {
+        let height = block.height;
+        let mut transactions = block.parse(self.config.network)?;
+        source
+            .resolve_inputs(Some(&self.postgres), &mut transactions, self.config.network)
+            .await
             .map_err(|e| format!("Input resolution failed at {height}: {e}"))?;
+        let mut flows = Vec::new();
         for transaction in &transactions {
             flows.extend(ShieldedFlow::from_transaction(transaction));
         }
@@ -359,16 +348,16 @@ impl Indexer {
             .postgres
             .batch_insert_with_header_and_flows(
                 height,
-                &block_hash,
-                block_time,
+                &block.hash,
+                block.header.time,
                 &transactions,
                 &flows,
-                &header,
+                &block.header,
             )
             .await
             .map_err(|e| format!("DB insert error: {}", e))?;
 
-        Ok((tx_count, flow_count as u32))
+        Ok((transactions.len() as u32, flow_count as u32))
     }
 
     /// Run backfill from start_height to end_height (or tip)
@@ -377,7 +366,12 @@ impl Indexer {
         start_height: Option<u32>,
         end_height: Option<u32>,
     ) -> Result<(), String> {
-        let tip = self.zebra.get_tip_height()?;
+        let source = Arc::new(BlockSource::open_kind(
+            &self.config,
+            self.config.block_source,
+            Some(Arc::clone(&self.zebra)),
+        )?);
+        let tip = source.tip().await?;
 
         // If no start specified, resume from backfill checkpoint
         let start = match start_height {
@@ -410,10 +404,22 @@ impl Indexer {
         let mut last_successful_height = start.checked_sub(1);
         let mut checkpointed_height = start.checked_sub(1);
         let mut failure_state_active = self.has_active_failure_state().await?;
+        let mut blocks = source.blocks(start, end);
 
         while current <= end {
-            // Index single block
-            match self.index_block(current).await {
+            // Index single block; a source error aborts like a write error.
+            let indexed = match blocks.recv().await {
+                Some(Ok(block)) if block.height == current => {
+                    self.index_sourced_block(&source, block).await
+                }
+                Some(Ok(block)) => Err(format!(
+                    "block source returned height {} while {} was expected",
+                    block.height, current
+                )),
+                Some(Err(error)) => Err(format!("block source error: {error}")),
+                None => Err("block source stopped early".to_string()),
+            };
+            match indexed {
                 Ok((tx_count, flow_count)) => {
                     total_txs += tx_count as u64;
                     total_flows += flow_count as u64;

@@ -51,6 +51,10 @@ pub struct BlockInfo {
     /// the Ironwood pool exists at this height.
     #[serde(default)]
     pub trees: Option<BlockTrees>,
+    /// Transaction ids in block order (`getblock` verbosity 1). Entries are
+    /// strings on Zakura and `{"txid": ...}` objects on some other nodes.
+    #[serde(default)]
+    pub tx: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -60,6 +64,22 @@ pub struct BlockTrees {
 }
 
 impl BlockInfo {
+    /// The node's transaction ids, when it listed them.
+    pub fn txids(&self) -> Option<Vec<String>> {
+        self.tx.as_ref().map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_str()
+                        .or_else(|| entry.get("txid").and_then(|v| v.as_str()))
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        })
+    }
+
     /// Whether the node reports an Ironwood note commitment tree at this
     /// block. `getblock` exposes the Sapling and Orchard roots but no
     /// Ironwood root; that one is only available from `z_gettreestate`.
@@ -198,6 +218,20 @@ impl ZebraRpc {
             url,
             auth,
             cookie_path,
+        })
+    }
+
+    /// Client for `url` with no authentication (tests and local tools).
+    pub fn for_url(url: &str) -> Result<Self, String> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+        Ok(Self {
+            client,
+            url: url.to_string(),
+            auth: None,
+            cookie_path: None,
         })
     }
 

@@ -38,6 +38,15 @@ struct Cli {
     #[arg(long, default_value = "1000")]
     batch_size: usize,
 
+    /// Where offline tools read block bodies: auto (RocksDB only on a pre-v32
+    /// Zakura state, else node RPC), rpc, or rocksdb (refused on v32)
+    #[arg(long, global = true, env = "INDEXER_BLOCK_SOURCE")]
+    block_source: Option<config::BlockSourceKind>,
+
+    /// Node RPC requests one offline tool keeps in flight (1-16, default 4)
+    #[arg(long, global = true, env = "INDEXER_RPC_CONCURRENCY")]
+    rpc_concurrency: Option<usize>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -323,8 +332,8 @@ enum Commands {
         /// targeted range runs; writes are idempotent)
         #[arg(long)]
         no_resume: bool,
-        /// Read blocks over the node RPC instead of RocksDB (needed for tip
-        /// blocks the node has not flushed yet; slower)
+        /// Read blocks over the node RPC whatever INDEXER_BLOCK_SOURCE says
+        /// (same as `--block-source rpc`)
         #[arg(long)]
         rpc_source: bool,
         /// Sample diffs to print per category
@@ -404,6 +413,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.database_url = url;
     }
     config.batch_size = cli.batch_size;
+    if let Some(kind) = cli.block_source {
+        config.block_source = kind;
+    }
+    if let Some(concurrency) = cli.rpc_concurrency {
+        if !(1..=config::MAX_RPC_CONCURRENCY).contains(&concurrency) {
+            return Err(format!(
+                "--rpc-concurrency must be between 1 and {}",
+                config::MAX_RPC_CONCURRENCY
+            )
+            .into());
+        }
+        config.rpc_concurrency = concurrency;
+    }
 
     let suppress_banner = matches!(
         &cli.command,
@@ -542,7 +564,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         }
         Commands::Block { height } => {
-            commands::inspect::show_block(&config, height)?;
+            commands::inspect::show_block(&config, height).await?;
         }
         Commands::Verify {
             height,
@@ -554,7 +576,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
         }
         Commands::Tx { height, index } => {
-            commands::inspect::show_transaction(&config, height, index)?;
+            commands::inspect::show_transaction(&config, height, index).await?;
         }
         Commands::Compare {
             sample,

@@ -1,5 +1,6 @@
 use crate::config::Config;
-use crate::db::ZebraState;
+use crate::db::BlockSource;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Run backfill indexer (with PostgreSQL writes)
@@ -28,7 +29,7 @@ pub(crate) async fn run_backfill(
 }
 
 /// Run metadata-only backfill (locktime, expiry_height, sapling/sprout counts).
-/// Reads raw txs from RocksDB, parses with the fixed parser, and issues targeted
+/// Reads raw txs from the block source, parses with the fixed parser, and issues targeted
 /// UPDATEs on the transactions table. Does NOT touch outputs, inputs, address_transactions, or flows.
 pub(crate) async fn run_backfill_metadata(
     config: &Config,
@@ -45,12 +46,12 @@ pub(crate) async fn run_backfill_metadata(
         );
     }
 
-    let zebra = ZebraState::open(config)?;
+    let source = Arc::new(BlockSource::open(config)?);
     let postgres = PostgresWriter::connect(&config.database_url)
         .await
         .map_err(|e| format!("PostgreSQL error: {}", e))?;
 
-    let tip = zebra.get_tip_height()?;
+    let tip = source.tip().await?;
     let end = to.unwrap_or(tip);
 
     let checkpoint_key = "metadata_backfill_height";
@@ -90,39 +91,32 @@ pub(crate) async fn run_backfill_metadata(
     let mut total_txs_updated = 0u64;
     let mut total_txs_parsed = 0u64;
     let mut current = start;
+    let batch_size = batch_size.max(1);
+    let mut blocks = source.blocks(start, end);
 
     while current <= end {
-        let batch_end = (current + batch_size - 1).min(end);
+        let batch_end = current.saturating_add(batch_size - 1).min(end);
         let mut batch_txs = Vec::new();
 
+        // A missing or unparsable block aborts before the checkpoint moves
+        // past it, so no height is skipped silently.
         for height in current..=batch_end {
-            let hash_bytes = match zebra.get_block_hash(height) {
-                Ok(h) => h,
-                Err(e) => {
-                    tracing::warn!("Skipping height {} (no block hash): {}", height, e);
-                    continue;
+            let block = match blocks.recv().await {
+                Some(Ok(block)) if block.height == height => block,
+                Some(Ok(block)) => {
+                    return Err(format!(
+                        "block source returned height {} while {height} was expected",
+                        block.height
+                    ))
                 }
+                Some(Err(e)) => return Err(format!("Block source error at {height}: {e}")),
+                None => return Err(format!("Block source stopped before {height}")),
             };
-            let block_hash = crate::util::display_hash(&hash_bytes);
-
-            let raw_txs = match zebra.iter_block_transactions(height) {
-                Ok(txs) => txs,
-                Err(e) => {
-                    tracing::warn!("Skipping height {} (no txs): {}", height, e);
-                    continue;
-                }
-            };
-
-            for (_tx_index, raw) in &raw_txs {
-                match TransactionParser::parse(raw, height, &block_hash, config.network) {
-                    Ok(tx) => {
-                        total_txs_parsed += 1;
-                        batch_txs.push(tx);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Parse error at {}:{}: {}", height, _tx_index, e);
-                    }
-                }
+            for (tx_index, raw) in &block.transactions {
+                let tx = TransactionParser::parse(raw, height, &block.hash, config.network)
+                    .map_err(|e| format!("Parse error at {height}:{tx_index}: {e}"))?;
+                total_txs_parsed += 1;
+                batch_txs.push(tx);
             }
         }
 
@@ -332,7 +326,7 @@ pub(crate) async fn run_backfill_scripts(config: &Config, batch_size: u32) -> Re
         );
     }
 
-    let zebra = ZebraState::open(config)?;
+    let source = BlockSource::open(config)?;
     let _postgres = PostgresWriter::connect(&config.database_url)
         .await
         .map_err(|e| format!("PostgreSQL error: {}", e))?;
@@ -384,95 +378,78 @@ pub(crate) async fn run_backfill_scripts(config: &Config, batch_size: u32) -> Re
             let vout_index: i32 = row.get("vout_index");
             let block_height: i64 = row.get("block_height");
 
-            // Look up the raw transaction from Zebra RocksDB
-            let raw_txs = match zebra.iter_block_transactions(block_height as u32) {
-                Ok(txs) => txs,
-                Err(_) => {
+            // One transaction by id from the block source (RPC on v32).
+            let raw = match source.transaction(&txid).await {
+                Ok(raw) => raw,
+                Err(e) => {
+                    tracing::warn!(%txid, block_height, error = %e, "script backfill source error");
                     errors += 1;
                     continue;
                 }
             };
 
             let mut found = false;
-            for (_tx_idx, raw) in &raw_txs {
-                let block_hash_bytes = match zebra.get_block_hash(block_height as u32) {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
-                let block_hash = crate::util::display_hash(&block_hash_bytes);
-
-                match TransactionParser::parse(
-                    raw,
-                    block_height as u32,
-                    &block_hash,
-                    config.network,
-                ) {
-                    Ok(tx) => {
-                        if tx.txid == txid {
-                            if let Some(output) = tx.vout.iter().find(|o| o.n == vout_index as u32)
-                            {
-                                if output.script_type == "pubkey"
-                                    || output.script_type == "multisig"
-                                {
-                                    if output.pubkey_exposures.is_empty() {
-                                        errors += 1;
-                                        found = true;
-                                        break;
-                                    }
-                                    // Populate canonical script/exposure metadata first.
-                                    // The targeted integrity repair clears legacy synthetic
-                                    // addresses atomically with activity/summary correction.
-                                    sqlx::query(
-                                        r#"UPDATE transaction_outputs
-                                           SET script_type = $1, script_pubkey = $2
-                                           WHERE txid = $3 AND vout_index = $4"#,
-                                    )
-                                    .bind(&output.script_type)
-                                    .bind(&output.script_pub_key)
-                                    .bind(&txid)
-                                    .bind(vout_index)
-                                    .execute(&mut *db_tx)
-                                    .await
-                                    .map_err(|e| format!("Update error: {}", e))?;
-
-                                    sqlx::query(
-                                        "DELETE FROM transparent_key_exposures \
-                                         WHERE txid=$1 AND vout_index=$2",
-                                    )
-                                    .bind(&txid)
-                                    .bind(vout_index)
-                                    .execute(&mut *db_tx)
-                                    .await
-                                    .map_err(|e| format!("Exposure reset error: {}", e))?;
-                                    for exposure in &output.pubkey_exposures {
-                                        sqlx::query(
-                                            r#"INSERT INTO transparent_key_exposures
-                                               (txid, vout_index, key_index, pubkey_hex, script_type, derived_address)
-                                               VALUES ($1, $2, $3, $4, $5, $6)
-                                               ON CONFLICT (txid, vout_index, key_index) DO UPDATE SET
-                                                   pubkey_hex = EXCLUDED.pubkey_hex,
-                                                   script_type = EXCLUDED.script_type,
-                                                   derived_address = EXCLUDED.derived_address"#
-                                        )
-                                        .bind(&txid)
-                                        .bind(vout_index)
-                                        .bind(exposure.pubkey_index as i32)
-                                        .bind(&exposure.pubkey_hex)
-                                        .bind(&output.script_type)
-                                        .bind(&exposure.derived_p2pkh)
-                                        .execute(&mut *db_tx)
-                                        .await
-                                        .map_err(|e| format!("Exposure upsert error: {}", e))?;
-                                    }
-
-                                    reclassified += 1;
-                                }
+            match TransactionParser::parse(&raw, block_height as u32, "", config.network) {
+                Ok(tx) => {
+                    if let Some(output) = tx.vout.iter().find(|o| o.n == vout_index as u32) {
+                        if output.script_type == "pubkey" || output.script_type == "multisig" {
+                            if output.pubkey_exposures.is_empty() {
+                                errors += 1;
+                                continue;
                             }
-                            found = true;
-                            break;
+                            // Populate canonical script/exposure metadata first.
+                            // The targeted integrity repair clears legacy synthetic
+                            // addresses atomically with activity/summary correction.
+                            sqlx::query(
+                                r#"UPDATE transaction_outputs
+                                   SET script_type = $1, script_pubkey = $2
+                                   WHERE txid = $3 AND vout_index = $4"#,
+                            )
+                            .bind(&output.script_type)
+                            .bind(&output.script_pub_key)
+                            .bind(&txid)
+                            .bind(vout_index)
+                            .execute(&mut *db_tx)
+                            .await
+                            .map_err(|e| format!("Update error: {}", e))?;
+
+                            sqlx::query(
+                                "DELETE FROM transparent_key_exposures \
+                                 WHERE txid=$1 AND vout_index=$2",
+                            )
+                            .bind(&txid)
+                            .bind(vout_index)
+                            .execute(&mut *db_tx)
+                            .await
+                            .map_err(|e| format!("Exposure reset error: {}", e))?;
+                            for exposure in &output.pubkey_exposures {
+                                sqlx::query(
+                                    r#"INSERT INTO transparent_key_exposures
+                                       (txid, vout_index, key_index, pubkey_hex, script_type, derived_address)
+                                       VALUES ($1, $2, $3, $4, $5, $6)
+                                       ON CONFLICT (txid, vout_index, key_index) DO UPDATE SET
+                                           pubkey_hex = EXCLUDED.pubkey_hex,
+                                           script_type = EXCLUDED.script_type,
+                                           derived_address = EXCLUDED.derived_address"#
+                                )
+                                .bind(&txid)
+                                .bind(vout_index)
+                                .bind(exposure.pubkey_index as i32)
+                                .bind(&exposure.pubkey_hex)
+                                .bind(&output.script_type)
+                                .bind(&exposure.derived_p2pkh)
+                                .execute(&mut *db_tx)
+                                .await
+                                .map_err(|e| format!("Exposure upsert error: {}", e))?;
+                            }
+
+                            reclassified += 1;
                         }
+                        found = true;
                     }
-                    Err(_) => continue,
+                }
+                Err(e) => {
+                    tracing::warn!(%txid, error = %e, "script backfill parse error");
                 }
             }
             if !found {

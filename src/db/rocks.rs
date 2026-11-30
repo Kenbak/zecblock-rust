@@ -9,14 +9,89 @@ use crate::config::Config;
 use rocksdb::{IteratorMode, Options, DB};
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::Path;
 use std::time::Instant;
 use zakura_chain::block::Header as ZebraHeader;
 use zakura_chain::serialization::ZcashDeserialize;
+
+/// The first Zakura state format that keeps finalized transaction bodies in
+/// `static_files/` instead of RocksDB's `tx_by_loc` (Zakura 1.9.0).
+pub const STATIC_FILE_BODIES_FORMAT: u64 = 32;
+
+/// Zakura's directory of static transaction files, inside the state directory.
+const STATIC_FILE_DIR: &str = "static_files";
+
+/// Where a Zakura state directory keeps finalized transaction bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateLayout {
+    /// Bodies live in RocksDB `tx_by_loc` (state format v31 and older).
+    RocksBodies { format: Option<u64> },
+    /// Bodies live in `static_files/` (state format v32 and newer). RocksDB
+    /// keeps headers and indexes only, so `tx_by_loc` reads come back empty.
+    StaticFileBodies { format: Option<u64> },
+}
+
+impl StateLayout {
+    /// Classify a state directory without opening RocksDB. Any one of these
+    /// marks the static-file layout: a `static_files/` directory, a `version`
+    /// file whose major format is 32 or newer, or a `vNN` directory name with
+    /// NN >= 32 (Zakura names state directories `state/vNN/<network>`).
+    pub fn detect(path: &Path) -> Self {
+        let format = Self::format_from_version_file(path).or_else(|| Self::format_from_path(path));
+        let static_dir = path.join(STATIC_FILE_DIR);
+        if static_dir.is_dir() || format.is_some_and(|major| major >= STATIC_FILE_BODIES_FORMAT) {
+            StateLayout::StaticFileBodies { format }
+        } else {
+            StateLayout::RocksBodies { format }
+        }
+    }
+
+    pub fn has_rocks_bodies(&self) -> bool {
+        matches!(self, StateLayout::RocksBodies { .. })
+    }
+
+    /// `version` holds `major.minor.patch`; older states hold `minor.patch`
+    /// only, which carries no major version.
+    fn format_from_version_file(path: &Path) -> Option<u64> {
+        let text = std::fs::read_to_string(path.join("version")).ok()?;
+        let parts: Vec<&str> = text.trim().split('.').collect();
+        match parts.as_slice() {
+            [major, _, _] => major.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn format_from_path(path: &Path) -> Option<u64> {
+        path.components().rev().find_map(|component| {
+            component
+                .as_os_str()
+                .to_str()?
+                .strip_prefix('v')?
+                .parse::<u64>()
+                .ok()
+        })
+    }
+
+    /// The error every RocksDB body read returns on a static-file state.
+    pub fn refusal(&self, path: &Path) -> String {
+        let format = match self {
+            StateLayout::RocksBodies { format } | StateLayout::StaticFileBodies { format } => {
+                format.map_or_else(|| "unknown".to_string(), |major| format!("v{major}"))
+            }
+        };
+        format!(
+            "refusing to read block bodies from RocksDB at {path:?}: Zakura state format {format} \
+             keeps transaction bodies in {STATIC_FILE_DIR}/, so RocksDB would return empty blocks. \
+             Use the node RPC source (--block-source rpc or INDEXER_BLOCK_SOURCE=rpc)"
+        )
+    }
+}
 
 /// Wrapper around Zebra's RocksDB state
 pub struct ZebraState {
     db: DB,
     config: Config,
+    layout: StateLayout,
     _secondary_path: std::path::PathBuf,
 }
 
@@ -50,13 +125,29 @@ impl ZebraState {
         let db = DB::open_cf_as_secondary(&opts, path, &secondary_path, &cf_names)
             .map_err(|e| format!("Failed to open RocksDB as secondary: {}", e))?;
 
-        tracing::info!("RocksDB opened in {:?}", start.elapsed());
+        let layout = StateLayout::detect(path);
+        tracing::info!(?layout, "RocksDB opened in {:?}", start.elapsed());
 
         Ok(Self {
             db,
             config: config.clone(),
+            layout,
             _secondary_path: secondary_path,
         })
+    }
+
+    /// Where this state directory keeps transaction bodies.
+    pub fn layout(&self) -> StateLayout {
+        self.layout
+    }
+
+    /// Fail unless `tx_by_loc` really holds the bodies.
+    fn require_rocks_bodies(&self) -> Result<(), String> {
+        if self.layout.has_rocks_bodies() {
+            Ok(())
+        } else {
+            Err(self.layout.refusal(&self.config.zebra_state_path))
+        }
     }
 
     /// Replay the primary's latest MANIFEST and WAL into this secondary view.
@@ -119,6 +210,12 @@ impl ZebraState {
 
     /// Get and parse block header
     pub fn get_block_header(&self, height: u32) -> Result<ParsedBlockHeader, String> {
+        self.get_chain_header(height)
+            .map(|header| ParsedBlockHeader::from_chain_header(&header))
+    }
+
+    /// The consensus header at `height`, as stored (still in RocksDB on v32).
+    pub fn get_chain_header(&self, height: u32) -> Result<ZebraHeader, String> {
         let cf = self
             .db
             .cf_handle("block_header_by_height")
@@ -135,9 +232,8 @@ impl ZebraState {
             Ok(Some(value)) => {
                 // Parse header using zakura-chain
                 let mut cursor = Cursor::new(&value[..]);
-                let header = ZebraHeader::zcash_deserialize(&mut cursor)
-                    .map_err(|e| format!("Failed to parse header: {:?}", e))?;
-                Ok(ParsedBlockHeader::from_chain_header(&header))
+                ZebraHeader::zcash_deserialize(&mut cursor)
+                    .map_err(|e| format!("Failed to parse header: {:?}", e))
             }
             Ok(None) => Err(format!("Block header not found at height {}", height)),
             Err(e) => Err(format!("Error reading block header: {}", e)),
@@ -146,6 +242,7 @@ impl ZebraState {
 
     /// Get transaction by location (block height + tx index)
     pub fn get_transaction_by_loc(&self, height: u32, tx_index: u16) -> Result<Vec<u8>, String> {
+        self.require_rocks_bodies()?;
         let cf = self
             .db
             .cf_handle("tx_by_loc")
@@ -199,8 +296,13 @@ impl ZebraState {
     }
 
     /// Iterate over all transactions in a block
-    /// Returns (tx_index, raw_tx_bytes) for each transaction
+    /// Returns (tx_index, raw_tx_bytes) for each transaction.
+    ///
+    /// Never returns an empty list: every valid block has a coinbase, so a
+    /// block with no bodies means they are stored elsewhere (Zakura v32
+    /// static files) or were pruned, and the caller must not index it.
     pub fn iter_block_transactions(&self, height: u32) -> Result<Vec<(u16, Vec<u8>)>, String> {
+        self.require_rocks_bodies()?;
         let cf = self
             .db
             .cf_handle("tx_by_loc")
@@ -232,13 +334,43 @@ impl ZebraState {
             }
         }
 
+        if transactions.is_empty() {
+            // Distinguish "no such block" from "header without a body".
+            self.get_block_hash(height)?;
+            return Err(format!(
+                "block {height} has a header but no transaction bodies in RocksDB tx_by_loc \
+                 (bodies moved to static files or pruned); refusing to treat it as empty"
+            ));
+        }
+
         Ok(transactions)
     }
 
-    /// Get count of transactions in a block
-    pub fn get_block_tx_count(&self, height: u32) -> Result<u16, String> {
-        let txs = self.iter_block_transactions(height)?;
-        Ok(txs.len() as u16)
+    /// Transaction ids of a block from the `hash_by_tx_loc` index, which
+    /// stays in RocksDB on every state format.
+    pub fn get_block_tx_hashes(&self, height: u32) -> Result<Vec<[u8; 32]>, String> {
+        let cf = self
+            .db
+            .cf_handle("hash_by_tx_loc")
+            .ok_or("hash_by_tx_loc CF not found")?;
+        let prefix = [
+            ((height >> 16) & 0xFF) as u8,
+            ((height >> 8) & 0xFF) as u8,
+            (height & 0xFF) as u8,
+        ];
+        let mut hashes = Vec::new();
+        for item in self.db.prefix_iterator_cf(cf, prefix) {
+            let (key, value) = item.map_err(|e| format!("Error iterating tx hashes: {e}"))?;
+            if key.len() < 5 || key[0..3] != prefix {
+                break;
+            }
+            let hash: [u8; 32] = value
+                .get(..32)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| format!("Invalid tx hash length at {height}: {}", value.len()))?;
+            hashes.push(hash);
+        }
+        Ok(hashes)
     }
 
     /// Get transaction location (height, index) by txid hash
