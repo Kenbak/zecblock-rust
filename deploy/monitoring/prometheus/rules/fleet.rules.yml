@@ -523,6 +523,18 @@ groups:
           summary: "The indexer health check has not run for {{ $value | humanizeDuration }} (it should run every 5 minutes)."
           impact: "If the indexer breaks, nobody will be told."
           action: "Check its timer: systemctl status check-indexer-health.timer."
+      - alert: IndexerHealthCheckMissing
+        # Hosts that run an indexer writer must export the indexer health
+        # metrics. Testnet had no check until 2026-11-30, so a 48-hour stall
+        # went unnoticed (2026-11-26 testnet indexer stall postmortem).
+        expr: up{job="node",role=~"mainnet-primary|testnet"} == 1 unless on (instance) zecblock_indexer_health_last_run_timestamp_seconds
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          title: "Indexer health check missing"
+          summary: "This server runs an indexer, but its indexer health check has never reported."
+          impact: "If the indexer stops or falls behind, nobody will be told."
+          action: "Install and enable the indexer health timer for this host (testnet: cipherscan-rust-testnet-health.timer)."
       - alert: OpsCheckFailing
         expr: zecblock_ops_check_ok{check=~"node_sync|redis|pg_pool|api_realtime"} == 0
         for: 5m

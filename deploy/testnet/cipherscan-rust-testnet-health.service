@@ -1,0 +1,30 @@
+# Testnet indexer health check. Same script and metrics as the mainnet
+# cipherscan-rust-health.service; only the indexer unit name differs.
+# Alerts come from the fleet monitor (IndexerUnhealthy, IndexerHealthCheckStale,
+# IndexerHealthCheckMissing), so Telegram stays off here.
+#
+# Added after the 2026-11-26 testnet indexer stall: testnet had no indexer-lag
+# check, so a crash-looping writer went unnoticed for about 48 hours.
+
+[Unit]
+Description=CipherScan Rust Indexer Health Check (Testnet)
+After=network-online.target cipherscan-rust-testnet.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root/cipherscan-rust
+
+EnvironmentFile=/root/cipherscan-rust/.env
+Environment=INDEXER_SERVICE_NAME=cipherscan-rust-testnet.service
+Environment=INDEXER_TELEGRAM_ALERTS=off
+
+# systemd creates /var/lib/cipherscan-rust-monitor automatically.
+StateDirectory=cipherscan-rust-monitor
+
+ExecStart=/root/cipherscan-rust/deploy/check-indexer-health.sh
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cipherscan-rust-health

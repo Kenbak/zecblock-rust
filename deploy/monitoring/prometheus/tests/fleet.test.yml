@@ -324,6 +324,31 @@ tests:
               summary: "The Backup check on this server is failing."
               title: "Backup check failing"
 
+  - name: indexer hosts without an indexer health check
+    interval: 1m
+    input_series:
+      - series: 'up{job="node",instance="10.77.0.21:9100",host="testnet",role="testnet"}'
+        values: '1x40'
+      - series: 'up{job="node",instance="10.77.0.1:9100",host="primary",role="mainnet-primary"}'
+        values: '1x40'
+      - series: 'zecblock_indexer_health_last_run_timestamp_seconds{instance="10.77.0.1:9100",host="primary"}'
+        values: '0+60x40'
+      - series: 'up{job="node",instance="10.77.0.22:9100",host="analytics",role="analytics"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: IndexerHealthCheckMissing
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: IndexerHealthCheckMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node, instance: "10.77.0.21:9100", host: testnet, role: testnet}
+            exp_annotations:
+              title: "Indexer health check missing"
+              summary: "This server runs an indexer, but its indexer health check has never reported."
+              impact: "If the indexer stops or falls behind, nobody will be told."
+              action: "Install and enable the indexer health timer for this host (testnet: cipherscan-rust-testnet-health.timer)."
+
   - name: observer gaps alert only when recurring, not for one restart burst
     interval: 1m
     input_series:

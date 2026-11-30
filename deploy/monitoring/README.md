@@ -211,6 +211,15 @@ alerts; `CaptureExporterDown` mutes capture/census alerts for that network;
 - Census: `CensusGossipStale` (> 20 m per source), `CensusGossipTruncated`,
   `CensusSnapshotStale`/`Missing` (v3).
 - Monitor: `Watchdog`, `PrometheusRuleFailures`, `AlertmanagerNotificationsFailing`.
+- Indexer: `IndexerUnhealthy` (critical), `IndexerHealthCheckStale`, and
+  `IndexerHealthCheckMissing` (a `mainnet-primary` or `testnet` host with no
+  indexer health metrics for 30 m). Testnet runs the same
+  `check-indexer-health.sh` from `deploy/testnet/cipherscan-rust-testnet-health.timer`
+  with `INDEXER_SERVICE_NAME=cipherscan-rust-testnet.service` and Telegram off.
+  Install on the testnet host:
+  `install -m 644 deploy/testnet/cipherscan-rust-testnet-health.{service,timer} /etc/systemd/system/`,
+  `systemctl daemon-reload`, `systemctl enable --now cipherscan-rust-testnet-health.timer`,
+  then check `zecblock_indexer_healthy` appears in the textfile directory.
 
 Thresholds marked "initial" in the rules (receipt, gossip and snapshot
 cadences) are first guesses; tune them after a week of real data.
