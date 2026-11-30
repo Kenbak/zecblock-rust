@@ -12,7 +12,9 @@
 #   bash deploy/run-benchmark.sh --runs 5 --allow-shared-host
 #
 # Prerequisites:
-#   - Zakura/Zebra RocksDB state available at $ZEBRA_STATE_PATH
+#   - A block source: the node's JSON-RPC (ZEBRA_RPC_URL/ZEBRA_RPC_COOKIE_FILE,
+#     required on a Zakura v32 state) or a pre-v32 RocksDB state at
+#     $ZEBRA_STATE_PATH (INDEXER_BLOCK_SOURCE=auto|rpc|rocksdb)
 #   - PostgreSQL running with superuser access (for createdb)
 #   - cipherscan-indexer binary built (cargo build --release)
 

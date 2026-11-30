@@ -1,21 +1,20 @@
 use crate::config::Config;
-use crate::db::ZebraState;
+use crate::db::{BlockCache, BlockSource};
 
 /// Show a specific block with all its transactions
-pub(crate) fn show_block(config: &Config, height: u32) -> Result<(), String> {
+pub(crate) async fn show_block(config: &Config, height: u32) -> Result<(), String> {
     use crate::indexer::TransactionParser;
 
-    let zebra = ZebraState::open(config)?;
-
-    let hash = zebra.get_block_hash(height)?;
-    let block_hash = crate::util::display_hash(&hash);
+    let source = BlockSource::open(config)?;
+    let block = source.block(height).await?;
+    let block_hash = block.hash.clone();
 
     println!("📦 Block {}", height);
     println!("────────────────────────────────────────────────────────────");
     println!("   Hash: {}", block_hash);
 
     // Get all transactions in block
-    let transactions = zebra.iter_block_transactions(height)?;
+    let transactions = block.transactions;
     println!("   Transactions: {}", transactions.len());
     println!();
 
@@ -77,17 +76,16 @@ pub(crate) fn show_block(config: &Config, height: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Show a specific transaction parsed from RocksDB
-pub(crate) fn show_transaction(config: &Config, height: u32, index: u16) -> Result<(), String> {
+/// Show a specific transaction parsed from the block source
+pub(crate) async fn show_transaction(
+    config: &Config,
+    height: u32,
+    index: u16,
+) -> Result<(), String> {
     use crate::indexer::TransactionParser;
 
-    let zebra = ZebraState::open(config)?;
-
-    // Get block hash
-    let block_hash = { crate::util::display_hash(&zebra.get_block_hash(height)?) };
-
-    // Get raw transaction
-    let raw = zebra.get_transaction_by_loc(height, index)?;
+    let source = BlockSource::open(config)?;
+    let (block_hash, raw) = BlockCache::new(&source).transaction(height, index).await?;
 
     println!("📋 Transaction at {}:{}", height, index);
     println!("────────────────────────────────────────────────────────────");
