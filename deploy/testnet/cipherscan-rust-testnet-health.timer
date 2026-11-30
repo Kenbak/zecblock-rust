@@ -1,0 +1,12 @@
+[Unit]
+Description=Run CipherScan Rust Indexer Health Check (Testnet) Every 5 Minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+AccuracySec=15s
+Persistent=true
+Unit=cipherscan-rust-testnet-health.service
+
+[Install]
+WantedBy=timers.target
