@@ -583,18 +583,29 @@ mod tests {
         bytes
     }
 
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "cipherscan-block-source-{}-{}-{}",
-            name,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A temporary directory removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "cipherscan-block-source-{}-{}-{}",
+                name,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -619,7 +630,8 @@ mod tests {
 
     #[test]
     fn state_layout_detects_static_file_bodies() {
-        let legacy = scratch_dir("legacy").join("state/v30/testnet");
+        let legacy_root = Scratch::new("legacy");
+        let legacy = legacy_root.0.join("state/v30/testnet");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("version"), "30.1.0").unwrap();
         assert_eq!(
@@ -628,26 +640,30 @@ mod tests {
         );
 
         // Old `minor.patch` version files fall back to the directory name.
-        let old_version = scratch_dir("old").join("state/v27/mainnet");
+        let old_version_root = Scratch::new("old");
+        let old_version = old_version_root.0.join("state/v27/mainnet");
         std::fs::create_dir_all(&old_version).unwrap();
         std::fs::write(old_version.join("version"), "3.0").unwrap();
         assert!(StateLayout::detect(&old_version).has_rocks_bodies());
 
-        let named = scratch_dir("named").join("state/v32/mainnet");
+        let named_root = Scratch::new("named");
+        let named = named_root.0.join("state/v32/mainnet");
         std::fs::create_dir_all(&named).unwrap();
         assert_eq!(
             StateLayout::detect(&named),
             StateLayout::StaticFileBodies { format: Some(32) }
         );
 
-        let versioned = scratch_dir("versioned").join("custom");
+        let versioned_root = Scratch::new("versioned");
+        let versioned = versioned_root.0.join("custom");
         std::fs::create_dir_all(&versioned).unwrap();
         // Zakura 1.9.0 testnet writes build metadata after the patch number.
         std::fs::write(versioned.join("version"), "32.0.0+indexer\n").unwrap();
         assert!(!StateLayout::detect(&versioned).has_rocks_bodies());
 
         // A static_files directory wins even when names say otherwise.
-        let moved = scratch_dir("moved").join("state/v30/testnet");
+        let moved_root = Scratch::new("moved");
+        let moved = moved_root.0.join("state/v30/testnet");
         std::fs::create_dir_all(moved.join("static_files")).unwrap();
         assert!(!StateLayout::detect(&moved).has_rocks_bodies());
     }
@@ -746,7 +762,8 @@ mod tests {
         let fixture = fixture(3_428_142);
 
         // Pre-v32 layout with bodies: the full block, checked against its header.
-        let legacy = scratch_dir("rocks-legacy").join("state/v30/mainnet");
+        let legacy_root = Scratch::new("rocks-legacy");
+        let legacy = legacy_root.0.join("state/v30/mainnet");
         std::fs::create_dir_all(&legacy).unwrap();
         write_rocks_state(&legacy, &fixture, true);
         {
@@ -766,7 +783,8 @@ mod tests {
 
         // The incident: headers and indexes present, bodies gone. Before the
         // fix this returned Ok with 0 transactions.
-        let hollow = scratch_dir("rocks-hollow").join("state/v30/mainnet");
+        let hollow_root = Scratch::new("rocks-hollow");
+        let hollow = hollow_root.0.join("state/v30/mainnet");
         std::fs::create_dir_all(&hollow).unwrap();
         write_rocks_state(&hollow, &fixture, false);
         {
@@ -780,7 +798,8 @@ mod tests {
 
         // The same rows in a v32 directory: every body read is refused up front,
         // while header and index reads keep working.
-        let v32 = scratch_dir("rocks-v32").join("state/v32/mainnet");
+        let v32_root = Scratch::new("rocks-v32");
+        let v32 = v32_root.0.join("state/v32/mainnet");
         std::fs::create_dir_all(v32.join("static_files")).unwrap();
         write_rocks_state(&v32, &fixture, true);
         {
