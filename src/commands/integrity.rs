@@ -603,15 +603,25 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("rebuilt address scan failed: {error}"))?;
 
+    // One index lookup per touched address. A join with GROUP BY lets the
+    // planner choose a sequential scan of the whole movement table once a
+    // high-volume address is touched (9.8 s on testnet, against 1.1 s here).
     sqlx::query(
         r#"
         INSERT INTO addresses
           (address,balance,total_received,total_sent,tx_count,first_seen,last_seen,address_type,updated_at)
-        SELECT activity.address,SUM(value_out)-SUM(value_in),SUM(value_out),SUM(value_in),
-               COUNT(DISTINCT txid),MIN(block_time),MAX(block_time),'transparent',NOW()
-        FROM address_transactions activity
-        JOIN integrity_touched_addresses touched USING(address)
-        GROUP BY activity.address
+        SELECT touched.address,history.balance,history.received,history.sent,
+               history.tx_count,history.first_seen,history.last_seen,'transparent',NOW()
+        FROM integrity_touched_addresses touched
+        CROSS JOIN LATERAL (
+          SELECT SUM(value_out)-SUM(value_in) balance,
+                 SUM(value_out) received,SUM(value_in) sent,
+                 COUNT(DISTINCT txid)::bigint tx_count,
+                 MIN(block_time) first_seen,MAX(block_time) last_seen
+          FROM address_transactions activity
+          WHERE activity.address=touched.address
+        ) history
+        WHERE history.tx_count > 0
         ON CONFLICT(address) DO UPDATE SET
           balance=EXCLUDED.balance,total_received=EXCLUDED.total_received,
           total_sent=EXCLUDED.total_sent,tx_count=EXCLUDED.tx_count,
@@ -668,13 +678,17 @@ pub(crate) async fn repair(
     let summary_mismatches: i64 = sqlx::query_scalar(
         r#"
         WITH expected AS (
-          SELECT activity.address,SUM(value_out)-SUM(value_in) balance,
+          SELECT touched.address,history.*
+          FROM integrity_touched_addresses touched
+          CROSS JOIN LATERAL (
+          SELECT SUM(value_out)-SUM(value_in) balance,
                  SUM(value_out) received,SUM(value_in) sent,
                  COUNT(DISTINCT txid)::bigint tx_count,
                  MIN(block_time) first_seen,MAX(block_time) last_seen
           FROM address_transactions activity
-          JOIN integrity_touched_addresses touched USING(address)
-          GROUP BY activity.address
+          WHERE activity.address=touched.address
+        ) history
+          WHERE history.tx_count > 0
         )
         SELECT COUNT(*) FROM expected
         JOIN addresses summary USING(address)
