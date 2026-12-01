@@ -1804,13 +1804,26 @@ async fn clear_stale_archives(pool: &PgPool, txids: &[String], hashes: &[String]
 /// second at the transaction's position, and recomputes the owners.
 #[tokio::test]
 async fn integrity_repair_removes_misplaced_activity_rows() {
+    misplaced_activity_repair(false).await;
+}
+
+/// The same repair with the rows below the settled height, so the owners'
+/// settled history is summed before the lock and combined under it.
+#[tokio::test]
+async fn integrity_repair_combines_settled_history() {
+    misplaced_activity_repair(true).await;
+}
+
+async fn misplaced_activity_repair(settled: bool) {
     let _serial = ROLLBACK_TESTS.lock().await;
     let pool = test_pool().await;
     let w = writer().await;
     let (from, to) = (90_001_100u32, 90_001_102u32);
+    let tip = to + 5_000;
     let owner = "tTEST9orphanowner00000000000000000a".to_string();
     let ghost = "tTEST9orphanghost00000000000000000b".to_string();
-    cleanup(&pool, from, to, &[&owner, &ghost]).await;
+    let miner = "tTEST9orphanminer00000000000000000c".to_string();
+    cleanup(&pool, from, tip, &[&owner, &ghost, &miner]).await;
     let txid = |tag: &str| format!("{tag:0<64}");
     let block = |height: u32| format!("{:0>64}", height % 1000);
 
@@ -1871,6 +1884,21 @@ async fn integrity_repair_removes_misplaced_activity_rows() {
         .await
         .unwrap();
 
+    if settled {
+        let tip_hash = format!("{:0>64}", "e5");
+        let mined = coinbase_to(txid("f9"), tip, &tip_hash, vec![(miner.clone(), 5)]);
+        w.batch_insert_with_header_and_flows(
+            tip,
+            &tip_hash,
+            1_700_500_000,
+            &[mined],
+            &[],
+            &header(1),
+        )
+        .await
+        .unwrap();
+    }
+
     let before = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
         .await
         .unwrap();
@@ -1886,5 +1914,5 @@ async fn integrity_repair_removes_misplaced_activity_rows() {
     assert_eq!(address_row(&pool, &owner).await.unwrap(), (0, 100, 100, 2));
     assert_eq!(address_row(&pool, &ghost).await.unwrap(), (100, 100, 0, 2));
 
-    cleanup(&pool, from, to, &[&owner, &ghost]).await;
+    cleanup(&pool, from, tip, &[&owner, &ghost, &miner]).await;
 }
