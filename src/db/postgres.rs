@@ -1913,26 +1913,40 @@ impl PostgresWriter {
             .await?;
         }
 
+        // Each touched address loses exactly the removed movement rows. All
+        // rows of a removed transaction go, so its distinct count is exact.
+        // Applying these deltas keeps the cost per block independent of an
+        // address's history (a funding-stream address has millions of rows).
         sqlx::query(
-            r#"CREATE TEMP TABLE stale_touched_addresses ON COMMIT DROP AS
-               SELECT DISTINCT address FROM address_transactions
-               WHERE txid IN (SELECT txid FROM stale_evicted_txids)"#,
+            r#"CREATE TEMP TABLE stale_address_deltas ON COMMIT DROP AS
+               SELECT address,
+                      SUM(value_out) AS received, SUM(value_in) AS sent,
+                      COUNT(DISTINCT txid) AS transactions,
+                      MIN(block_time) AS earliest, MAX(block_time) AS latest
+               FROM address_transactions
+               WHERE txid IN (SELECT txid FROM stale_evicted_txids)
+               GROUP BY address"#,
         )
         .execute(&mut *db_tx)
         .await?;
-        sqlx::query("ANALYZE stale_touched_addresses")
+        sqlx::query("ANALYZE stale_address_deltas")
             .execute(&mut *db_tx)
             .await?;
-        let touched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stale_touched_addresses")
+        let touched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stale_address_deltas")
             .fetch_one(&mut *db_tx)
             .await?;
 
-        // Outputs elsewhere must no longer point at a removed spender. The
-        // caller re-marks them once the replacement block is written.
+        // Outputs elsewhere must no longer point at a removed spender. Found
+        // through the removed inputs (indexed), not by scanning spent_txid.
+        // The caller re-marks them once the replacement block is written.
         sqlx::query(
-            r#"UPDATE transaction_outputs
+            r#"UPDATE transaction_outputs output
                SET spent = FALSE, spent_txid = NULL, spent_at = NULL
-               WHERE spent_txid IN (SELECT txid FROM stale_evicted_txids)"#,
+               FROM transaction_inputs input
+               WHERE input.txid IN (SELECT txid FROM stale_evicted_txids)
+                 AND output.txid = input.prev_txid
+                 AND output.vout_index = input.prev_vout
+                 AND output.spent_txid = input.txid"#,
         )
         .execute(&mut *db_tx)
         .await?;
@@ -1950,35 +1964,32 @@ impl PostgresWriter {
             .execute(&mut *db_tx)
             .await?;
 
+        // first_seen/last_seen are recomputed only when a removed row held
+        // the boundary; the subquery runs for those addresses alone.
         sqlx::query(
-            r#"INSERT INTO addresses (
-                   address, balance, total_received, total_sent,
-                   tx_count, first_seen, last_seen, address_type, updated_at
-               )
-               SELECT at.address,
-                      SUM(at.value_out) - SUM(at.value_in),
-                      SUM(at.value_out), SUM(at.value_in),
-                      COUNT(DISTINCT at.txid),
-                      MIN(at.block_time), MAX(at.block_time),
-                      'transparent', NOW()
-               FROM address_transactions at
-               JOIN stale_touched_addresses touched ON touched.address = at.address
-               GROUP BY at.address
-               ON CONFLICT (address) DO UPDATE SET
-                   balance = EXCLUDED.balance,
-                   total_received = EXCLUDED.total_received,
-                   total_sent = EXCLUDED.total_sent,
-                   tx_count = EXCLUDED.tx_count,
-                   first_seen = EXCLUDED.first_seen,
-                   last_seen = EXCLUDED.last_seen,
-                   updated_at = NOW()"#,
+            r#"UPDATE addresses summary
+               SET balance = summary.balance - (delta.received - delta.sent),
+                   total_received = summary.total_received - delta.received,
+                   total_sent = summary.total_sent - delta.sent,
+                   tx_count = summary.tx_count - delta.transactions,
+                   first_seen = CASE WHEN delta.earliest <= summary.first_seen
+                       THEN (SELECT MIN(at.block_time) FROM address_transactions at
+                             WHERE at.address = summary.address)
+                       ELSE summary.first_seen END,
+                   last_seen = CASE WHEN delta.latest >= summary.last_seen
+                       THEN (SELECT MAX(at.block_time) FROM address_transactions at
+                             WHERE at.address = summary.address)
+                       ELSE summary.last_seen END,
+                   updated_at = NOW()
+               FROM stale_address_deltas delta
+               WHERE summary.address = delta.address"#,
         )
         .execute(&mut *db_tx)
         .await?;
         sqlx::query(
             r#"DELETE FROM addresses a
-               USING stale_touched_addresses touched
-               WHERE a.address = touched.address
+               USING stale_address_deltas delta
+               WHERE a.address = delta.address
                  AND NOT EXISTS (
                      SELECT 1 FROM address_transactions at
                      WHERE at.address = a.address
