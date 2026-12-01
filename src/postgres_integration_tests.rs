@@ -1600,3 +1600,291 @@ async fn delete_inputs_and_outputs(pool: &PgPool, txids: &[String]) {
         .await
         .unwrap();
 }
+
+/// A historical block that is not on the node's chain is replaced in place:
+/// its phantom coinbase disappears, a canonical transaction stored at the
+/// wrong height moves to its canonical block, outputs that later inputs
+/// already spend are flagged, and every summary equals the movement ledger.
+#[tokio::test]
+async fn stale_historical_blocks_are_replaced_in_place() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (90_001_000u32, 90_001_002u32);
+    let miner = "tTEST9staleminer000000000000000000a".to_string();
+    let phantom1 = "tTEST9stalephantom0000000000000001".to_string();
+    let phantom2 = "tTEST9stalephantom0000000000000002".to_string();
+    let q = "tTEST9staleq0000000000000000000000q".to_string();
+    let r = "tTEST9staler0000000000000000000000r".to_string();
+    let r2 = "tTEST9staler2000000000000000000000s".to_string();
+    let c2 = "tTEST9stalec2000000000000000000000t".to_string();
+    let everyone: Vec<&str> = [&miner, &phantom1, &phantom2, &q, &r, &r2, &c2]
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    cleanup(&pool, from, to, &everyone).await;
+    let txid = |tag: &str| format!("{tag:0<64}");
+    let hash = |tag: &str| format!("{tag:0>64}");
+    let all_txids: Vec<String> = ["a0", "51", "52", "77", "c1", "c2", "dd"]
+        .iter()
+        .map(|t| txid(t))
+        .collect();
+    clear_stale_archives(&pool, &all_txids, &[hash("e1"), hash("e2")]).await;
+
+    let (h0, h1, h2) = (from, from + 1, from + 2);
+    let m0 = coinbase_to(txid("a0"), h0, &hash("b0"), vec![(miner.clone(), 50)]);
+    // What an old indexer stored: side-chain blocks at h1 and h2, with the
+    // canonical spend T misplaced into the stale h2.
+    let stale1 = coinbase_to(txid("51"), h1, &hash("e1"), vec![(phantom1.clone(), 10)]);
+    let stale2 = coinbase_to(txid("52"), h2, &hash("e2"), vec![(phantom2.clone(), 7)]);
+    let t_at = |height: u32, block: &str| {
+        heavy_tx(
+            txid("77"),
+            height,
+            block,
+            vec![(txid("a0"), 0, miner.clone(), 50)],
+            vec![(r.clone(), 49)],
+        )
+    };
+    // The canonical spend U of C (missing so far) was stored with the value
+    // the node supplied, as the live writer does.
+    let c = coinbase_to(txid("c1"), h1, &hash("b1"), vec![(q.clone(), 20)]);
+    let u_at = |block: &str| {
+        heavy_tx(
+            txid("dd"),
+            h2,
+            block,
+            vec![(txid("c1"), 0, q.clone(), 20)],
+            vec![(r2.clone(), 19)],
+        )
+    };
+    for (height, block, txs) in [
+        (h0, hash("b0"), vec![m0.clone()]),
+        (h1, hash("e1"), vec![stale1]),
+        (
+            h2,
+            hash("e2"),
+            vec![stale2, t_at(h2, &hash("e2")), u_at(&hash("e2"))],
+        ),
+    ] {
+        w.batch_insert_with_header_and_flows(height, &block, 1_700_100_000, &txs, &[], &header(1))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        address_row(&pool, &q).await.unwrap().0,
+        -20,
+        "the defect: a spend of a missing canonical output"
+    );
+
+    // Guard: a stored hash that changed since the comparison is refused.
+    assert!(w
+        .evict_stale_block(h1, Some(&hash("ff")), &[txid("c1")], "test")
+        .await
+        .is_err());
+
+    // Height h1: node block [C, T].
+    let node1 = vec![c.clone(), t_at(h1, &hash("b1"))];
+    let ids1: Vec<String> = node1.iter().map(|tx| tx.txid.clone()).collect();
+    let evicted = w
+        .evict_stale_block(h1, Some(&hash("e1")), &ids1, "test stale h1")
+        .await
+        .unwrap();
+    assert_eq!(evicted.removed_transactions, 1);
+    assert_eq!(evicted.moved_transactions, 1, "T moves from h2 to h1");
+    w.batch_insert_with_header_and_flows(h1, &hash("b1"), 1_700_100_000, &node1, &[], &header(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        w.mark_outputs_spent_by_indexed_inputs(&ids1).await.unwrap(),
+        1,
+        "C is spent by the already-indexed U"
+    );
+
+    // Height h2: node block [C2, U], where U spends C.
+    let c2_tx = coinbase_to(txid("c2"), h2, &hash("b2"), vec![(c2.clone(), 5)]);
+    let node2 = vec![c2_tx, u_at(&hash("b2"))];
+    let ids2: Vec<String> = node2.iter().map(|tx| tx.txid.clone()).collect();
+    let evicted = w
+        .evict_stale_block(h2, Some(&hash("e2")), &ids2, "test stale h2")
+        .await
+        .unwrap();
+    assert_eq!(
+        evicted.removed_transactions, 2,
+        "the phantom and U remain at h2"
+    );
+    w.batch_insert_with_header_and_flows(h2, &hash("b2"), 1_700_100_000, &node2, &[], &header(1))
+        .await
+        .unwrap();
+    w.mark_outputs_spent_by_indexed_inputs(&ids2).await.unwrap();
+
+    for phantom in [&phantom1, &phantom2] {
+        assert!(
+            address_row(&pool, phantom).await.is_none(),
+            "phantom receipts removed"
+        );
+    }
+    assert_eq!(address_row(&pool, &miner).await.unwrap(), (0, 50, 50, 2));
+    assert_eq!(address_row(&pool, &q).await.unwrap(), (0, 20, 20, 2));
+    assert_eq!(address_row(&pool, &r).await.unwrap(), (49, 49, 0, 1));
+    assert_eq!(address_row(&pool, &r2).await.unwrap(), (19, 19, 0, 1));
+
+    let t_height: i64 = sqlx::query_scalar("SELECT block_height FROM transactions WHERE txid=$1")
+        .bind(txid("77"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(t_height, h1 as i64);
+    let misplaced: i64 = sqlx::query_scalar(concat!(
+        "SELECT COUNT(*) FROM address_transactions activity ",
+        "LEFT JOIN transactions chain_tx ON chain_tx.txid=activity.txid ",
+        "WHERE activity.block_height BETWEEN $1 AND $2 AND (chain_tx.txid IS NULL ",
+        "OR chain_tx.block_height <> activity.block_height ",
+        "OR chain_tx.tx_index <> activity.tx_index)"
+    ))
+    .bind(from as i32)
+    .bind(to as i32)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(misplaced, 0);
+    let spent: Vec<(String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT txid, spent, spent_txid FROM transaction_outputs WHERE txid = ANY($1) ORDER BY txid",
+    )
+    .bind(&all_txids)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        spent,
+        vec![
+            (txid("77"), false, None),
+            (txid("a0"), true, Some(txid("77"))),
+            (txid("c1"), true, Some(txid("dd"))),
+            (txid("c2"), false, None),
+            (txid("dd"), false, None),
+        ]
+    );
+    let archived: Vec<String> = sqlx::query_scalar(
+        "SELECT hash FROM orphaned_blocks WHERE height BETWEEN $1 AND $2 ORDER BY height",
+    )
+    .bind(from as i64)
+    .bind(to as i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(archived, vec![hash("e1"), hash("e2")]);
+
+    clear_stale_archives(&pool, &all_txids, &[hash("e1"), hash("e2")]).await;
+    cleanup(&pool, from, to, &everyone).await;
+}
+
+async fn clear_stale_archives(pool: &PgPool, txids: &[String], hashes: &[String]) {
+    for statement in [
+        "DELETE FROM orphaned_transaction_inputs WHERE block_hash = ANY($1)",
+        "DELETE FROM orphaned_transaction_outputs WHERE block_hash = ANY($1)",
+        "DELETE FROM orphaned_transactions WHERE block_hash = ANY($1)",
+    ] {
+        sqlx::query(statement)
+            .bind(hashes)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM orphaned_transactions WHERE txid = ANY($1)")
+        .bind(txids)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Movement rows left by old reorg rollbacks: a row whose transaction is
+/// gone, and a second row for a transaction that was mined again at another
+/// height. The audit counts both; the repair removes the first, rebuilds the
+/// second at the transaction's position, and recomputes the owners.
+#[tokio::test]
+async fn integrity_repair_removes_misplaced_activity_rows() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (90_001_100u32, 90_001_102u32);
+    let owner = "tTEST9orphanowner00000000000000000a".to_string();
+    let ghost = "tTEST9orphanghost00000000000000000b".to_string();
+    cleanup(&pool, from, to, &[&owner, &ghost]).await;
+    let txid = |tag: &str| format!("{tag:0<64}");
+    let block = |height: u32| format!("{:0>64}", height % 1000);
+
+    let fund = coinbase_to(txid("f1"), from, &block(from), vec![(owner.clone(), 100)]);
+    w.batch_insert_with_header_and_flows(
+        from,
+        &block(from),
+        1_700_200_000,
+        &[fund],
+        &[],
+        &header(1),
+    )
+    .await
+    .unwrap();
+    let spend = heavy_tx(
+        txid("f2"),
+        from + 1,
+        &block(from + 1),
+        vec![(txid("f1"), 0, owner.clone(), 100)],
+        vec![(ghost.clone(), 99)],
+    );
+    let base = coinbase_to(
+        txid("f3"),
+        from + 1,
+        &block(from + 1),
+        vec![(ghost.clone(), 1)],
+    );
+    w.batch_insert_with_header_and_flows(
+        from + 1,
+        &block(from + 1),
+        1_700_200_060,
+        &[base, spend],
+        &[],
+        &header(1),
+    )
+    .await
+    .unwrap();
+
+    // The leftovers an old rollback could leave: the spend's old row at
+    // another height, and a row for a transaction that no longer exists.
+    sqlx::query(
+        r#"INSERT INTO address_transactions
+             (address, txid, block_height, tx_index, block_time, is_input, is_output, value_in, value_out)
+           VALUES ($1, $2, $3, 0, 1700200120, TRUE, FALSE, 100, 0),
+                  ($4, $5, $3, 1, 1700200120, FALSE, TRUE, 0, 7)"#,
+    )
+    .bind(&owner)
+    .bind(txid("f2"))
+    .bind((from + 2) as i32)
+    .bind(&ghost)
+    .bind(txid("9e"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE addresses SET balance = -100, total_sent = 200 WHERE address = $1")
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let before = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(before.orphan_activity, 2);
+
+    crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
+        .await
+        .unwrap();
+    let after = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(after.orphan_activity, 0);
+    assert_eq!(address_row(&pool, &owner).await.unwrap(), (0, 100, 100, 2));
+    assert_eq!(address_row(&pool, &ghost).await.unwrap(), (100, 100, 0, 2));
+
+    cleanup(&pool, from, to, &[&owner, &ghost]).await;
+}

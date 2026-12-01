@@ -110,6 +110,13 @@ INDEXER_HEALTH_TIMEOUT_SECONDS=45
 # Recompute block sizes from stored transactions (preview first)
 ./target/release/cipherscan-indexer repair-block-sizes --dry-run
 
+# Replace stored historical blocks that are not on the node's chain (blocks
+# indexed before reorg handling existed). Compare first; the write archives
+# each stale block like a reorg rollback and writes the node's block.
+# Then repair accounting over the same range.
+./target/release/cipherscan-indexer replace-stale-blocks --from 3800000 --to 4400000 --dry-run
+./target/release/cipherscan-indexer integrity repair --from 3800000 --to 4400000 --dry-run
+
 # Follow chain tip in real-time
 ./target/release/cipherscan-indexer live
 
