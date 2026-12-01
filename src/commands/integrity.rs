@@ -4,6 +4,30 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 const BLOCK_WRITE_LOCK: i64 = 0x4349_5048_4552;
 
+/// Movement rows in the range whose transaction is gone, or stored at
+/// another position. Older reorg rollbacks left both behind: a removed
+/// transaction kept its rows, and a transaction mined again at another
+/// height kept its old row beside the new one, counting it twice.
+macro_rules! orphan_activity_filter {
+    () => {
+        r#"
+        FROM address_transactions activity
+        LEFT JOIN transactions chain_tx ON chain_tx.txid=activity.txid
+        WHERE activity.block_height BETWEEN $1 AND $2
+          AND (chain_tx.txid IS NULL
+            OR chain_tx.block_height <> activity.block_height
+            OR chain_tx.tx_index <> activity.tx_index)
+        "#
+    };
+}
+const ORPHAN_ACTIVITY_COUNT: &str = concat!("SELECT COUNT(*)", orphan_activity_filter!());
+const ORPHAN_ACTIVITY_ROWS: &str = concat!(
+    "INSERT INTO integrity_orphan_activity \
+     SELECT activity.address, activity.txid, activity.block_height, activity.tx_index, \
+            chain_tx.txid IS NOT NULL",
+    orphan_activity_filter!()
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum IntegrityPhase {
     Audit,
@@ -11,7 +35,7 @@ pub(crate) enum IntegrityPhase {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct AuditReport {
+pub(crate) struct AuditReport {
     missing_exposures: i64,
     addressed_direct_scripts: i64,
     unresolved_prevouts: i64,
@@ -19,6 +43,7 @@ struct AuditReport {
     spent_mismatches: i64,
     negative_summaries: i64,
     algebra_mismatches: i64,
+    pub(crate) orphan_activity: i64,
 }
 
 impl AuditReport {
@@ -30,6 +55,7 @@ impl AuditReport {
             + self.spent_mismatches
             + self.negative_summaries
             + self.algebra_mismatches
+            + self.orphan_activity
     }
 }
 
@@ -74,7 +100,7 @@ pub(crate) async fn run(
                 print_report(from, to, report);
                 println!(
                     "dry-run: would repair direct scripts, mismatched prevouts, spent metadata, \
-                     negative summaries{}",
+                     misplaced activity rows, negative summaries{}",
                     if repair_range_summaries {
                         ", and summaries touched by the selected range"
                     } else {
@@ -107,7 +133,7 @@ pub(crate) async fn run(
     }
 }
 
-async fn audit(
+pub(crate) async fn audit(
     pool: &PgPool,
     from: u32,
     to: u32,
@@ -169,6 +195,13 @@ async fn audit(
     .await
     .map_err(|error| format!("prevout audit failed: {error}"))?;
 
+    let orphan_activity: i64 = sqlx::query_scalar(ORPHAN_ACTIVITY_COUNT)
+        .bind(from as i32)
+        .bind(to as i32)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| format!("activity position audit failed: {error}"))?;
+
     let summaries = sqlx::query(
         r#"
         SELECT
@@ -191,6 +224,7 @@ async fn audit(
         spent_mismatches: prevouts.get("spent_mismatches"),
         negative_summaries: summaries.get("negative_summaries"),
         algebra_mismatches: summaries.get("algebra_mismatches"),
+        orphan_activity,
     };
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(report)
@@ -200,7 +234,7 @@ fn print_report(from: u32, to: u32, report: AuditReport) {
     println!(
         "integrity range={from}..={to} missing_exposures={} addressed_direct_scripts={} \
          unresolved_prevouts={} prevout_mismatches={} spent_mismatches={} \
-         negative_summaries={} algebra_mismatches={}",
+         negative_summaries={} algebra_mismatches={} orphan_activity={}",
         report.missing_exposures,
         report.addressed_direct_scripts,
         report.unresolved_prevouts,
@@ -208,10 +242,11 @@ fn print_report(from: u32, to: u32, report: AuditReport) {
         report.spent_mismatches,
         report.negative_summaries,
         report.algebra_mismatches,
+        report.orphan_activity,
     );
 }
 
-async fn repair(
+pub(crate) async fn repair(
     pool: &PgPool,
     from: u32,
     to: u32,
@@ -310,6 +345,62 @@ async fn repair(
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("affected transaction scan failed: {error}"))?;
+
+    // Misplaced movement rows: drop rows of transactions that are gone, and
+    // rebuild the rows of transactions stored at another position with the
+    // other affected transactions below. Their owners' summaries are
+    // recomputed either way.
+    sqlx::query(
+        r#"CREATE TEMP TABLE integrity_orphan_activity(
+          address text NOT NULL,
+          txid text NOT NULL,
+          block_height integer NOT NULL,
+          tx_index integer NOT NULL,
+          transaction_exists boolean NOT NULL
+        ) ON COMMIT DROP"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("misplaced activity table failed: {error}"))?;
+    sqlx::query(ORPHAN_ACTIVITY_ROWS)
+        .bind(from as i32)
+        .bind(to as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("misplaced activity scan failed: {error}"))?;
+    sqlx::query(
+        r#"
+        INSERT INTO integrity_touched_addresses
+        SELECT DISTINCT address FROM integrity_orphan_activity
+        ON CONFLICT DO NOTHING
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("misplaced activity owners failed: {error}"))?;
+    sqlx::query(
+        r#"
+        INSERT INTO integrity_affected_txids
+        SELECT DISTINCT txid FROM integrity_orphan_activity WHERE transaction_exists
+        ON CONFLICT DO NOTHING
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("misplaced activity transactions failed: {error}"))?;
+    sqlx::query(
+        r#"
+        DELETE FROM address_transactions activity
+        USING integrity_orphan_activity orphan
+        WHERE NOT orphan.transaction_exists
+          AND activity.address=orphan.address AND activity.txid=orphan.txid
+          AND activity.block_height=orphan.block_height
+          AND activity.tx_index=orphan.tx_index
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("orphan activity removal failed: {error}"))?;
 
     sqlx::query(
         r#"

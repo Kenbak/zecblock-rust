@@ -29,6 +29,15 @@ struct LiveBlockOutcome {
     final_orchard_root: Option<String>,
 }
 
+/// What `replace_stale_block` changed at one height.
+#[derive(Debug, Clone, Copy)]
+pub struct StaleBlockReplacement {
+    pub eviction: crate::db::postgres::StaleBlockEviction,
+    pub written_transactions: u64,
+    /// Outputs of the written block flagged spent by already-indexed inputs.
+    pub spent_flagged: u64,
+}
+
 /// A committed block whose Ironwood root is fetched off the write path.
 struct IronwoodRootRequest {
     height: u32,
@@ -659,33 +668,8 @@ impl Indexer {
         let (mut transactions, mut header) =
             self.parse_encoded_block(height, block_hash, raw_block)?;
         let flows = self.resolve_live_prevouts(rpc, &mut transactions).await?;
-
-        // Raw headers do not expose Zebra's interpreted final pool roots.
-        // Preserve the existing API contract with one metadata RPC call while
-        // eliminating the old per-transaction RPC fan-out.
-        let block_info = rpc.get_block(block_hash).await?;
-        if block_info.hash != block_hash {
-            return Err(format!(
-                "RPC metadata hash mismatch at {height}: expected {block_hash}, got {}",
-                block_info.hash
-            ));
-        }
-        let needs_ironwood_root = block_info.has_ironwood_tree();
-        // A root the node reports in an unexpected shape is stored as NULL
-        // (unavailable) and can be repaired later; it must not stall
-        // canonical indexing.
-        let checked_root = |pool: &str, root: Option<String>| {
-            crate::db::rpc::normalize_root_hex(root).unwrap_or_else(|error| {
-                tracing::warn!(height, pool, %error, "node reported an unusable tree root");
-                None
-            })
-        };
-        header.final_sapling_root = checked_root("sapling", block_info.finalsaplingroot);
-        header.final_orchard_root = checked_root("orchard", block_info.finalorchardroot);
-        // `getblock` has no Ironwood root. It is filled after commit from
-        // `z_gettreestate`, which is too slow for the block write path.
-        header.final_ironwood_root = None;
-        header.difficulty = block_info.difficulty;
+        let needs_ironwood_root =
+            Self::apply_node_block_info(rpc, height, block_hash, &mut header).await?;
 
         let (_, flow_count) = self
             .postgres
@@ -715,6 +699,120 @@ impl Indexer {
             needs_ironwood_root,
             final_orchard_root: header.final_orchard_root,
         })
+    }
+
+    /// Replace one historical block that is not on the node's chain with the
+    /// node's block at that height. `stored_hash` is the stored hash the
+    /// caller compared (`None` when the height is missing). The stale block
+    /// is archived and removed first, then the node's block goes through the
+    /// live write path, and finally outputs that already-indexed later inputs
+    /// spend are flagged. A failure after the eviction leaves the height
+    /// missing; rerunning the command writes it.
+    pub async fn replace_stale_block(
+        &self,
+        rpc: &crate::db::ZebraRpc,
+        height: u32,
+        node_hash: &str,
+        stored_hash: Option<&str>,
+    ) -> Result<StaleBlockReplacement, String> {
+        let raw_hex = rpc.get_raw_block_hex(node_hash).await?;
+        let raw_block =
+            hex::decode(raw_hex).map_err(|e| format!("Invalid raw block hex at {height}: {e}"))?;
+        let (mut transactions, mut header) =
+            self.parse_encoded_block(height, node_hash, &raw_block)?;
+        let txids: Vec<String> = transactions.iter().map(|tx| tx.txid.clone()).collect();
+        let needs_ironwood_root =
+            Self::apply_node_block_info(rpc, height, node_hash, &mut header).await?;
+
+        let description = format!(
+            "integrity: stored block {} at {height} is not on the node's chain; replaced by {node_hash}",
+            stored_hash.unwrap_or("(missing)")
+        );
+        let eviction = self
+            .postgres
+            .evict_stale_block(height, stored_hash, &txids, &description)
+            .await
+            .map_err(|e| format!("stale block eviction at {height} failed: {e}"))?;
+
+        // Resolve after the eviction, so no prevout is read from a removed row.
+        let flows = self.resolve_live_prevouts(rpc, &mut transactions).await?;
+        self.postgres
+            .batch_insert_with_header_and_flows(
+                height,
+                node_hash,
+                header.time,
+                &transactions,
+                &flows,
+                &header,
+            )
+            .await
+            .map_err(|e| format!("DB insert error at {height}: {e}"))?;
+        let spent_flagged = self
+            .postgres
+            .mark_outputs_spent_by_indexed_inputs(&txids)
+            .await
+            .map_err(|e| format!("spent marking at {height} failed: {e}"))?;
+
+        if needs_ironwood_root {
+            let roots = rpc.get_block_roots(node_hash).await?;
+            if let Some(ironwood_root) = roots.ironwood {
+                if roots.orchard == header.final_orchard_root {
+                    self.postgres
+                        .set_final_ironwood_root(
+                            height,
+                            node_hash,
+                            &ironwood_root,
+                            header.final_orchard_root.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| format!("Ironwood root write at {height} failed: {e}"))?;
+                }
+            }
+        }
+
+        Ok(StaleBlockReplacement {
+            eviction,
+            written_transactions: transactions.len() as u64,
+            spent_flagged,
+        })
+    }
+
+    /// Fill the header fields only the node's interpreted block metadata
+    /// carries. Returns whether the block has an Ironwood tree whose root
+    /// still has to be fetched.
+    async fn apply_node_block_info(
+        rpc: &crate::db::ZebraRpc,
+        height: u32,
+        block_hash: &str,
+        header: &mut crate::db::ParsedBlockHeader,
+    ) -> Result<bool, String> {
+        // Raw headers do not expose Zebra's interpreted final pool roots.
+        // Preserve the existing API contract with one metadata RPC call while
+        // eliminating the old per-transaction RPC fan-out.
+        let block_info = rpc.get_block(block_hash).await?;
+        if block_info.hash != block_hash {
+            return Err(format!(
+                "RPC metadata hash mismatch at {height}: expected {block_hash}, got {}",
+                block_info.hash
+            ));
+        }
+        let needs_ironwood_root = block_info.has_ironwood_tree();
+        // A root the node reports in an unexpected shape is stored as NULL
+        // (unavailable) and can be repaired later; it must not stall
+        // canonical indexing.
+        let checked_root = |pool: &str, root: Option<String>| {
+            crate::db::rpc::normalize_root_hex(root).unwrap_or_else(|error| {
+                tracing::warn!(height, pool, %error, "node reported an unusable tree root");
+                None
+            })
+        };
+        header.final_sapling_root = checked_root("sapling", block_info.finalsaplingroot);
+        header.final_orchard_root = checked_root("orchard", block_info.finalorchardroot);
+        // `getblock` has no Ironwood root. It is filled after commit from
+        // `z_gettreestate`, which is too slow for the block write path.
+        header.final_ironwood_root = None;
+        header.difficulty = block_info.difficulty;
+        Ok(needs_ironwood_root)
     }
 
     /// Fetch Ironwood roots for committed blocks, one node request at a time.

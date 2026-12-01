@@ -86,6 +86,16 @@ pub struct BlockWriteMetrics {
     pub replay: bool,
 }
 
+/// What `evict_stale_block` removed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StaleBlockEviction {
+    /// Transactions stored at the evicted height.
+    pub removed_transactions: u64,
+    /// Replacement-block transactions that were stored at another height.
+    pub moved_transactions: u64,
+    pub touched_addresses: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockWriteResult {
     pub transaction_count: u64,
@@ -1763,6 +1773,251 @@ impl PostgresWriter {
 
         db_tx.commit().await?;
         Ok(orphan_count)
+    }
+
+    /// Remove one historical block that is not on the node's chain, so the
+    /// node's block can be written at that height. Unlike a reorg rollback,
+    /// later heights stay in place.
+    ///
+    /// The stored block is archived like a rollback archives it. Transactions
+    /// of the replacement block that are stored at another height are removed
+    /// too, so the writer can store them at their canonical position without
+    /// leaving their old movement rows behind. Summaries of every touched
+    /// address are recomputed from the surviving movement ledger.
+    ///
+    /// `stored_hash` is the hash the caller compared against the node; the
+    /// eviction is refused if the stored block changed since. `None` means the
+    /// height is missing and only the misplaced transactions are removed.
+    pub async fn evict_stale_block(
+        &self,
+        height: u32,
+        stored_hash: Option<&str>,
+        replacement_txids: &[String],
+        description: &str,
+    ) -> Result<StaleBlockEviction, sqlx::Error> {
+        let mut db_tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(Self::BLOCK_WRITE_LOCK)
+            .execute(&mut *db_tx)
+            .await?;
+
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT hash FROM blocks WHERE height = $1")
+                .bind(height as i64)
+                .fetch_optional(&mut *db_tx)
+                .await?;
+        if current.as_deref() != stored_hash {
+            return Err(sqlx::Error::Protocol(format!(
+                "block at {height} changed since it was compared with the node"
+            )));
+        }
+
+        sqlx::query("CREATE TEMP TABLE stale_evicted_txids (txid text PRIMARY KEY) ON COMMIT DROP")
+            .execute(&mut *db_tx)
+            .await?;
+        let own: u64 = sqlx::query(
+            "INSERT INTO stale_evicted_txids SELECT txid FROM transactions WHERE block_height = $1",
+        )
+        .bind(height as i64)
+        .execute(&mut *db_tx)
+        .await?
+        .rows_affected();
+        let moved: u64 = sqlx::query(
+            r#"INSERT INTO stale_evicted_txids
+               SELECT txid FROM transactions
+               WHERE txid = ANY($1) AND block_height <> $2
+               ON CONFLICT DO NOTHING"#,
+        )
+        .bind(replacement_txids)
+        .bind(height as i64)
+        .execute(&mut *db_tx)
+        .await?
+        .rows_affected();
+        sqlx::query("ANALYZE stale_evicted_txids")
+            .execute(&mut *db_tx)
+            .await?;
+
+        if current.is_some() {
+            let fork_event_id: i32 = sqlx::query_scalar(
+                r#"INSERT INTO fork_events (fork_height, depth, canonical_tip, orphaned_count,
+                                            source, description, detected_at, resolved_at)
+                   VALUES ($1, 1, $1, 1, 'integrity_stale_block', $2, NOW(), NOW())
+                   RETURNING id"#,
+            )
+            .bind(height as i64)
+            .bind(description)
+            .fetch_one(&mut *db_tx)
+            .await?;
+
+            sqlx::query(
+                r#"INSERT INTO orphaned_blocks (height, hash, timestamp, transaction_count, size, difficulty, miner_address, previous_block_hash, final_sapling_root, final_orchard_root, final_ironwood_root, coinbase_hex, fork_event_id, source, first_indexed_at, block_metadata)
+                   SELECT b.height, b.hash, b.timestamp, b.transaction_count, b.size, b.difficulty::text, b.miner_address, b.previous_block_hash, b.final_sapling_root, b.final_orchard_root, b.final_ironwood_root, b.coinbase_hex, $1, 'indexer', b.created_at, to_jsonb(b)
+                   FROM blocks b WHERE b.height = $2
+                   ON CONFLICT (hash) DO NOTHING"#,
+            )
+            .bind(fork_event_id)
+            .bind(height as i64)
+            .execute(&mut *db_tx)
+            .await?;
+
+            // Only the stale block's own transactions are orphans; misplaced
+            // canonical transactions are written again by the caller.
+            sqlx::query(
+                r#"INSERT INTO orphaned_transactions (
+                       txid, block_height, block_hash, "timestamp", tx_index, version, locktime,
+                       expiry_height, size, fee, is_coinbase,
+                       vin_count, vout_count, total_input, total_output,
+                       has_sapling, has_orchard, has_sprout, has_ironwood, has_shielded_data,
+                       sapling_spend_count, sapling_output_count, orchard_actions, ironwood_actions,
+                       sprout_joinsplit_count,
+                       value_balance, value_balance_sapling, value_balance_orchard, value_balance_ironwood,
+                       flow_type, privacy_score, fork_event_id, first_indexed_at,
+                       orchard_anchor, ironwood_anchor, value_balance_sprout
+                   )
+                   SELECT
+                       t.txid, t.block_height, t.block_hash, t.block_time, t.tx_index, t.version, t.locktime,
+                       t.expiry_height, t.size, t.fee, t.is_coinbase,
+                       t.vin_count, t.vout_count, t.total_input, t.total_output,
+                       t.has_sapling, t.has_orchard, t.has_sprout, t.has_ironwood, t.has_shielded_data,
+                       t.sapling_spend_count, t.sapling_output_count, t.orchard_actions, t.ironwood_actions,
+                       t.sprout_joinsplit_count,
+                       t.value_balance, t.value_balance_sapling, t.value_balance_orchard, t.value_balance_ironwood,
+                       t.flow_type, t.privacy_score, $1, t.created_at,
+                       t.orchard_anchor, t.ironwood_anchor, t.value_balance_sprout
+                   FROM transactions t WHERE t.block_height = $2
+                   ON CONFLICT (txid, block_hash) DO NOTHING"#,
+            )
+            .bind(fork_event_id)
+            .bind(height as i64)
+            .execute(&mut *db_tx)
+            .await?;
+            sqlx::query(
+                r#"INSERT INTO orphaned_transaction_inputs (txid, block_hash, vout_index, prev_txid, prev_vout, address, value, coinbase)
+                   SELECT ti.txid, t.block_hash, ti.vout_index, ti.prev_txid, ti.prev_vout, ti.address, ti.value, ti.coinbase
+                   FROM transaction_inputs ti
+                   JOIN transactions t ON ti.txid = t.txid
+                   WHERE t.block_height = $1"#,
+            )
+            .bind(height as i64)
+            .execute(&mut *db_tx)
+            .await?;
+            sqlx::query(
+                r#"INSERT INTO orphaned_transaction_outputs (txid, block_hash, vout_index, value, address, script_type)
+                   SELECT o.txid, t.block_hash, o.vout_index, o.value, o.address, o.script_type
+                   FROM transaction_outputs o
+                   JOIN transactions t ON o.txid = t.txid
+                   WHERE t.block_height = $1"#,
+            )
+            .bind(height as i64)
+            .execute(&mut *db_tx)
+            .await?;
+        }
+
+        sqlx::query(
+            r#"CREATE TEMP TABLE stale_touched_addresses ON COMMIT DROP AS
+               SELECT DISTINCT address FROM address_transactions
+               WHERE txid IN (SELECT txid FROM stale_evicted_txids)"#,
+        )
+        .execute(&mut *db_tx)
+        .await?;
+        sqlx::query("ANALYZE stale_touched_addresses")
+            .execute(&mut *db_tx)
+            .await?;
+        let touched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stale_touched_addresses")
+            .fetch_one(&mut *db_tx)
+            .await?;
+
+        // Outputs elsewhere must no longer point at a removed spender. The
+        // caller re-marks them once the replacement block is written.
+        sqlx::query(
+            r#"UPDATE transaction_outputs
+               SET spent = FALSE, spent_txid = NULL, spent_at = NULL
+               WHERE spent_txid IN (SELECT txid FROM stale_evicted_txids)"#,
+        )
+        .execute(&mut *db_tx)
+        .await?;
+        for statement in [
+            "DELETE FROM address_transactions WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
+            "DELETE FROM shielded_flows WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
+            "DELETE FROM transaction_inputs WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
+            "DELETE FROM transaction_outputs WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
+            "DELETE FROM transactions WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
+        ] {
+            sqlx::query(statement).execute(&mut *db_tx).await?;
+        }
+        sqlx::query("DELETE FROM blocks WHERE height = $1")
+            .bind(height as i64)
+            .execute(&mut *db_tx)
+            .await?;
+
+        sqlx::query(
+            r#"INSERT INTO addresses (
+                   address, balance, total_received, total_sent,
+                   tx_count, first_seen, last_seen, address_type, updated_at
+               )
+               SELECT at.address,
+                      SUM(at.value_out) - SUM(at.value_in),
+                      SUM(at.value_out), SUM(at.value_in),
+                      COUNT(DISTINCT at.txid),
+                      MIN(at.block_time), MAX(at.block_time),
+                      'transparent', NOW()
+               FROM address_transactions at
+               JOIN stale_touched_addresses touched ON touched.address = at.address
+               GROUP BY at.address
+               ON CONFLICT (address) DO UPDATE SET
+                   balance = EXCLUDED.balance,
+                   total_received = EXCLUDED.total_received,
+                   total_sent = EXCLUDED.total_sent,
+                   tx_count = EXCLUDED.tx_count,
+                   first_seen = EXCLUDED.first_seen,
+                   last_seen = EXCLUDED.last_seen,
+                   updated_at = NOW()"#,
+        )
+        .execute(&mut *db_tx)
+        .await?;
+        sqlx::query(
+            r#"DELETE FROM addresses a
+               USING stale_touched_addresses touched
+               WHERE a.address = touched.address
+                 AND NOT EXISTS (
+                     SELECT 1 FROM address_transactions at
+                     WHERE at.address = a.address
+                 )"#,
+        )
+        .execute(&mut *db_tx)
+        .await?;
+
+        db_tx.commit().await?;
+        Ok(StaleBlockEviction {
+            removed_transactions: own,
+            moved_transactions: moved,
+            touched_addresses: touched,
+        })
+    }
+
+    /// Flag the outputs of freshly written transactions that already-indexed
+    /// later inputs spend. A historical replacement block is written after
+    /// its spenders, so the writer's own spent marking cannot see them.
+    pub async fn mark_outputs_spent_by_indexed_inputs(
+        &self,
+        txids: &[String],
+    ) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            r#"
+            UPDATE transaction_outputs output
+            SET spent = TRUE, spent_txid = input.txid,
+                spent_at = to_timestamp(spender.block_time) AT TIME ZONE 'UTC'
+            FROM transaction_inputs input
+            JOIN transactions spender ON spender.txid = input.txid
+            WHERE output.txid = ANY($1)
+              AND input.prev_txid = output.txid
+              AND input.prev_vout = output.vout_index
+            "#,
+        )
+        .bind(txids)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// After re-indexing replacement blocks, backfill canonical_hash on orphaned_blocks
