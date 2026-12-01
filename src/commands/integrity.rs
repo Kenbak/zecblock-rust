@@ -446,6 +446,30 @@ pub(crate) async fn repair(
         .map_err(|error| format!("summary range scan failed: {error}"))?;
     }
 
+    // Spent metadata of historical outputs needs no block-write lock: a new
+    // block cannot spend an output that is already spent, so the live writer
+    // never updates these rows. Only rows that are wrong are rewritten.
+    sqlx::query(
+        r#"
+        UPDATE transaction_outputs previous
+        SET spent=TRUE,spent_txid=input.txid,
+            spent_at=to_timestamp(spender.block_time) AT TIME ZONE 'UTC'
+        FROM transaction_inputs input
+        JOIN transactions spender ON spender.txid=input.txid
+        WHERE spender.block_height BETWEEN $1 AND $2
+          AND previous.txid=input.prev_txid AND previous.vout_index=input.prev_vout
+          AND (previous.spent IS DISTINCT FROM TRUE
+            OR previous.spent_txid IS DISTINCT FROM input.txid
+            OR previous.spent_at IS DISTINCT FROM
+               (to_timestamp(spender.block_time) AT TIME ZONE 'UTC'))
+        "#,
+    )
+    .bind(from as i64)
+    .bind(to as i64)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("spent metadata correction failed: {error}"))?;
+
     for table in [
         "integrity_affected_txids",
         "integrity_touched_addresses",
@@ -607,23 +631,6 @@ pub(crate) async fn repair(
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("removed summary cleanup failed: {error}"))?;
-
-    sqlx::query(
-        r#"
-        UPDATE transaction_outputs previous
-        SET spent=TRUE,spent_txid=input.txid,
-            spent_at=to_timestamp(spender.block_time) AT TIME ZONE 'UTC'
-        FROM transaction_inputs input
-        JOIN transactions spender ON spender.txid=input.txid
-        WHERE spender.block_height BETWEEN $1 AND $2
-          AND previous.txid=input.prev_txid AND previous.vout_index=input.prev_vout
-        "#,
-    )
-    .bind(from as i64)
-    .bind(to as i64)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| format!("spent metadata correction failed: {error}"))?;
 
     let activity_mismatches: i64 = sqlx::query_scalar(
         r#"
