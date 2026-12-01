@@ -262,9 +262,9 @@ pub(crate) async fn repair(
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     set_timeouts(&mut tx, lock_timeout_ms, statement_timeout_ms).await?;
 
-    // Everything up to the block-write lock only reads, so the live writer is
-    // never held up by table-wide preflights or range scans. They cover
-    // historical rows the live writer does not touch.
+    // Everything up to the block-write lock touches only historical rows the
+    // live writer never rewrites (scans, spent metadata, prevout values), so
+    // the live writer is not held up by them.
     let missing_exposures: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*) FROM transaction_outputs output
@@ -470,39 +470,6 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("spent metadata correction failed: {error}"))?;
 
-    for table in [
-        "integrity_affected_txids",
-        "integrity_touched_addresses",
-        "integrity_value_mismatch_txids",
-    ] {
-        sqlx::query(&format!("ANALYZE {table}"))
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| format!("analyze {table} failed: {error}"))?;
-    }
-
-    // Writes start here. Statements under the lock get their own bound so a
-    // repair cannot hold the live writer for long.
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(BLOCK_WRITE_LOCK)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| format!("indexer lock failed: {error}"))?;
-    set_timeouts(&mut tx, lock_timeout_ms, locked_statement_timeout_ms).await?;
-    sqlx::query(
-        r#"
-        DELETE FROM address_transactions activity
-        USING integrity_orphan_activity orphan
-        WHERE NOT orphan.transaction_exists
-          AND activity.address=orphan.address AND activity.txid=orphan.txid
-          AND activity.block_height=orphan.block_height
-          AND activity.tx_index=orphan.tx_index
-        "#,
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| format!("orphan activity removal failed: {error}"))?;
-
     sqlx::query(
         "UPDATE transaction_outputs SET address=NULL \
          WHERE $1 AND script_type IN ('pubkey','multisig') AND address IS NOT NULL",
@@ -512,14 +479,18 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("direct-script correction failed: {error}"))?;
 
+    // Historical inputs and transaction totals need no block-write lock
+    // either: the live writer never rewrites a stored transaction. Only
+    // inputs whose value or owner differs from their prevout are rewritten.
     sqlx::query(
         r#"
         UPDATE transaction_inputs input
-        SET prev_txid=previous.txid, prev_vout=previous.vout_index,
-            value=previous.value, address=previous.address
+        SET value=previous.value, address=previous.address
         FROM transaction_outputs previous
         WHERE input.txid IN (SELECT txid FROM integrity_affected_txids)
           AND previous.txid=input.prev_txid AND previous.vout_index=input.prev_vout
+          AND (input.value IS DISTINCT FROM previous.value
+            OR input.address IS DISTINCT FROM previous.address)
         "#,
     )
     .execute(&mut *tx)
@@ -549,6 +520,40 @@ pub(crate) async fn repair(
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("transaction total correction failed: {error}"))?;
+
+    for table in [
+        "integrity_affected_txids",
+        "integrity_touched_addresses",
+        "integrity_value_mismatch_txids",
+    ] {
+        sqlx::query(&format!("ANALYZE {table}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| format!("analyze {table} failed: {error}"))?;
+    }
+
+    // Movement rows and summaries are shared with the live writer, so they
+    // change under the lock. Statements under it get their own bound so a
+    // repair cannot hold the live writer for long.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(BLOCK_WRITE_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("indexer lock failed: {error}"))?;
+    set_timeouts(&mut tx, lock_timeout_ms, locked_statement_timeout_ms).await?;
+    sqlx::query(
+        r#"
+        DELETE FROM address_transactions activity
+        USING integrity_orphan_activity orphan
+        WHERE NOT orphan.transaction_exists
+          AND activity.address=orphan.address AND activity.txid=orphan.txid
+          AND activity.block_height=orphan.block_height
+          AND activity.tx_index=orphan.tx_index
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("orphan activity removal failed: {error}"))?;
 
     sqlx::query(
         "DELETE FROM address_transactions \
