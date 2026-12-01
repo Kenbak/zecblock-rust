@@ -401,6 +401,11 @@ enum Commands {
         lock_timeout_ms: u64,
         #[arg(long, default_value = "600000")]
         statement_timeout_ms: u64,
+        /// Statement timeout once the repair holds the block-write lock, so a
+        /// slow write aborts (rolling back) instead of stalling the live
+        /// writer. Defaults to --statement-timeout-ms.
+        #[arg(long)]
+        locked_statement_timeout_ms: Option<u64>,
     },
 }
 
@@ -697,6 +702,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dry_run,
             lock_timeout_ms,
             statement_timeout_ms,
+            locked_statement_timeout_ms,
         } => {
             commands::integrity::run(
                 &config,
@@ -707,6 +713,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dry_run,
                 lock_timeout_ms,
                 statement_timeout_ms,
+                locked_statement_timeout_ms,
             )
             .await?;
         }

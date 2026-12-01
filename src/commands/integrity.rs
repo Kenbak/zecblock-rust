@@ -69,7 +69,9 @@ pub(crate) async fn run(
     dry_run: bool,
     lock_timeout_ms: u64,
     statement_timeout_ms: u64,
+    locked_statement_timeout_ms: Option<u64>,
 ) -> Result<(), String> {
+    let locked_statement_timeout_ms = locked_statement_timeout_ms.unwrap_or(statement_timeout_ms);
     if config.database_url.is_empty() {
         return Err("DATABASE_URL not configured".into());
     }
@@ -117,6 +119,7 @@ pub(crate) async fn run(
                 repair_range_summaries,
                 lock_timeout_ms,
                 statement_timeout_ms,
+                locked_statement_timeout_ms,
             )
             .await?;
 
@@ -246,6 +249,7 @@ fn print_report(from: u32, to: u32, report: AuditReport) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn repair(
     pool: &PgPool,
     from: u32,
@@ -253,15 +257,14 @@ pub(crate) async fn repair(
     repair_range_summaries: bool,
     lock_timeout_ms: u64,
     statement_timeout_ms: u64,
+    locked_statement_timeout_ms: u64,
 ) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     set_timeouts(&mut tx, lock_timeout_ms, statement_timeout_ms).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(BLOCK_WRITE_LOCK)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| format!("indexer lock failed: {error}"))?;
 
+    // Everything up to the block-write lock only reads, so the live writer is
+    // never held up by table-wide preflights or range scans. They cover
+    // historical rows the live writer does not touch.
     let missing_exposures: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*) FROM transaction_outputs output
@@ -280,6 +283,24 @@ pub(crate) async fn repair(
             "{missing_exposures} direct-script outputs require backfill-scripts first"
         ));
     }
+    // Direct-script ownership is rebuilt table-wide, so only when some row
+    // still attributes a direct script to an address.
+    let direct_scripts_dirty: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+          SELECT 1 FROM transaction_outputs
+          WHERE script_type IN ('pubkey','multisig') AND address IS NOT NULL
+        ) OR EXISTS (
+          SELECT 1 FROM transaction_inputs input
+          JOIN transaction_outputs previous
+            ON previous.txid=input.prev_txid AND previous.vout_index=input.prev_vout
+          WHERE previous.script_type IN ('pubkey','multisig') AND input.address IS NOT NULL
+        )
+        "#,
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| format!("direct-script preflight failed: {error}"))?;
 
     sqlx::query(
         r#"CREATE TEMP TABLE integrity_affected_txids(
@@ -330,18 +351,20 @@ pub(crate) async fn repair(
     sqlx::query(
         r#"
         INSERT INTO integrity_affected_txids
-        SELECT txid FROM transaction_outputs WHERE script_type IN ('pubkey','multisig')
+        SELECT txid FROM transaction_outputs
+        WHERE $1 AND script_type IN ('pubkey','multisig')
         UNION
         SELECT input.txid
         FROM transaction_inputs input
         JOIN transaction_outputs previous
           ON previous.txid=input.prev_txid AND previous.vout_index=input.prev_vout
-        WHERE previous.script_type IN ('pubkey','multisig')
+        WHERE $1 AND previous.script_type IN ('pubkey','multisig')
         UNION
         SELECT txid FROM integrity_value_mismatch_txids
         ON CONFLICT DO NOTHING
         "#,
     )
+    .bind(direct_scripts_dirty)
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("affected transaction scan failed: {error}"))?;
@@ -388,19 +411,6 @@ pub(crate) async fn repair(
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("misplaced activity transactions failed: {error}"))?;
-    sqlx::query(
-        r#"
-        DELETE FROM address_transactions activity
-        USING integrity_orphan_activity orphan
-        WHERE NOT orphan.transaction_exists
-          AND activity.address=orphan.address AND activity.txid=orphan.txid
-          AND activity.block_height=orphan.block_height
-          AND activity.tx_index=orphan.tx_index
-        "#,
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| format!("orphan activity removal failed: {error}"))?;
 
     sqlx::query(
         r#"
@@ -409,12 +419,13 @@ pub(crate) async fn repair(
         WHERE txid IN (SELECT txid FROM integrity_affected_txids)
         UNION
         SELECT address FROM transaction_outputs
-        WHERE script_type IN ('pubkey','multisig') AND address IS NOT NULL
+        WHERE $1 AND script_type IN ('pubkey','multisig') AND address IS NOT NULL
         UNION
         SELECT address FROM addresses WHERE balance < 0
         ON CONFLICT DO NOTHING
         "#,
     )
+    .bind(direct_scripts_dirty)
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("affected address scan failed: {error}"))?;
@@ -435,10 +446,44 @@ pub(crate) async fn repair(
         .map_err(|error| format!("summary range scan failed: {error}"))?;
     }
 
+    for table in [
+        "integrity_affected_txids",
+        "integrity_touched_addresses",
+        "integrity_value_mismatch_txids",
+    ] {
+        sqlx::query(&format!("ANALYZE {table}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| format!("analyze {table} failed: {error}"))?;
+    }
+
+    // Writes start here. Statements under the lock get their own bound so a
+    // repair cannot hold the live writer for long.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(BLOCK_WRITE_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("indexer lock failed: {error}"))?;
+    set_timeouts(&mut tx, lock_timeout_ms, locked_statement_timeout_ms).await?;
+    sqlx::query(
+        r#"
+        DELETE FROM address_transactions activity
+        USING integrity_orphan_activity orphan
+        WHERE NOT orphan.transaction_exists
+          AND activity.address=orphan.address AND activity.txid=orphan.txid
+          AND activity.block_height=orphan.block_height
+          AND activity.tx_index=orphan.tx_index
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("orphan activity removal failed: {error}"))?;
+
     sqlx::query(
         "UPDATE transaction_outputs SET address=NULL \
-         WHERE script_type IN ('pubkey','multisig') AND address IS NOT NULL",
+         WHERE $1 AND script_type IN ('pubkey','multisig') AND address IS NOT NULL",
     )
+    .bind(direct_scripts_dirty)
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("direct-script correction failed: {error}"))?;

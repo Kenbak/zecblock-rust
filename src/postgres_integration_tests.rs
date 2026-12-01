@@ -1876,7 +1876,7 @@ async fn integrity_repair_removes_misplaced_activity_rows() {
         .unwrap();
     assert_eq!(before.orphan_activity, 2);
 
-    crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000)
+    crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
         .await
         .unwrap();
     let after = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
