@@ -1904,9 +1904,14 @@ async fn misplaced_activity_repair(settled: bool) {
         .unwrap();
     assert_eq!(before.orphan_activity, 2);
 
-    crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
+    let outcome = crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
         .await
         .unwrap();
+    assert_eq!(outcome.failure(), None);
+    assert_eq!(
+        repair_run_status(&pool, outcome.run_id).await,
+        ("verified".into(), Some(0), None)
+    );
     let after = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
         .await
         .unwrap();
@@ -1915,4 +1920,96 @@ async fn misplaced_activity_repair(settled: bool) {
     assert_eq!(address_row(&pool, &ghost).await.unwrap(), (100, 100, 0, 2));
 
     cleanup(&pool, from, tip, &[&owner, &ghost, &miner]).await;
+}
+
+async fn repair_run_status(pool: &PgPool, run_id: i64) -> (String, Option<i64>, Option<String>) {
+    sqlx::query_as(
+        "SELECT status, summary_mismatches, verification_error FROM integrity_repair_runs WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A summary that differs from full history after the commit leaves the
+/// writes in place and the run recorded as a mismatch, never as a rollback.
+#[tokio::test]
+async fn integrity_repair_records_a_committed_summary_mismatch() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (90_001_200u32, 90_001_201u32);
+    let owner = "tTEST9mismatchowner000000000000000a".to_string();
+    cleanup(&pool, from, to, &[&owner]).await;
+    let txid = |tag: &str| format!("{tag:0<64}");
+    let block = |height: u32| format!("{:0>64}", height % 1000 + 3000);
+
+    let fund = coinbase_to(txid("e1"), from, &block(from), vec![(owner.clone(), 100)]);
+    w.batch_insert_with_header_and_flows(
+        from,
+        &block(from),
+        1_700_300_000,
+        &[fund],
+        &[],
+        &header(1),
+    )
+    .await
+    .unwrap();
+    // A leftover row for a transaction that no longer exists makes the repair
+    // touch the owner; the trigger then corrupts the summary it writes.
+    sqlx::query(
+        r#"INSERT INTO address_transactions
+             (address, txid, block_height, tx_index, block_time, is_input, is_output, value_in, value_out)
+           VALUES ($1, $2, $3, 0, 1700300060, FALSE, TRUE, 0, 7)"#,
+    )
+    .bind(&owner)
+    .bind(txid("e9"))
+    .bind((from + 1) as i32)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(&format!(
+        r#"CREATE OR REPLACE FUNCTION integrity_test_skew() RETURNS trigger AS $$
+           BEGIN NEW.balance := NEW.balance + 1; RETURN NEW; END $$ LANGUAGE plpgsql;
+           DROP TRIGGER IF EXISTS integrity_test_skew ON addresses;
+           CREATE TRIGGER integrity_test_skew BEFORE UPDATE ON addresses
+             FOR EACH ROW WHEN (NEW.address = '{owner}') EXECUTE FUNCTION integrity_test_skew();"#
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let result =
+        crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000).await;
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS integrity_test_skew ON addresses; \
+         DROP FUNCTION IF EXISTS integrity_test_skew();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let outcome = result.unwrap();
+
+    let failure = outcome.failure().unwrap();
+    assert!(
+        failure.contains("committed, not verified: 1 of 1 touched"),
+        "{failure}"
+    );
+    assert_eq!(
+        repair_run_status(&pool, outcome.run_id).await,
+        ("summary_mismatch".into(), Some(1), None)
+    );
+    // The committed repair stays: the orphan row is gone and the summary
+    // holds the (skewed) recompute.
+    let orphan: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM address_transactions WHERE txid = $1")
+            .bind(txid("e9"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(orphan, 0);
+    assert_eq!(address_row(&pool, &owner).await.unwrap().0, 101);
+
+    cleanup(&pool, from, to, &[&owner]).await;
 }
