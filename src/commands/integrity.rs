@@ -28,6 +28,95 @@ const ORPHAN_ACTIVITY_ROWS: &str = concat!(
     orphan_activity_filter!()
 );
 
+/// Movement rows this far below the indexed tip are settled: reorg rollbacks
+/// never reach them, so between the summary snapshot and the block-write lock
+/// only the repair itself changes them.
+const SETTLED_DEPTH_BLOCKS: i64 = 1_000;
+
+/// Each touched address's settled history ($1 = settled height), leaving out
+/// the movement rows this repair removes or rebuilds. A busy address can hold
+/// millions of rows, so this runs before the block-write lock.
+const SETTLED_HISTORY: &str = r#"
+    INSERT INTO integrity_settled_history
+    SELECT touched.address,history.received,history.sent,history.tx_count,
+           history.first_seen,history.last_seen
+    FROM integrity_touched_addresses touched
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(SUM(value_out),0) received,COALESCE(SUM(value_in),0) sent,
+             COUNT(DISTINCT txid)::bigint tx_count,
+             MIN(block_time) first_seen,MAX(block_time) last_seen
+      FROM address_transactions activity
+      WHERE activity.address=touched.address AND activity.block_height <= $1
+        AND NOT EXISTS (
+          SELECT 1 FROM integrity_affected_txids affected WHERE affected.txid=activity.txid
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM integrity_orphan_activity orphan
+          WHERE NOT orphan.transaction_exists
+            AND orphan.address=activity.address AND orphan.txid=activity.txid
+            AND orphan.block_height=activity.block_height
+            AND orphan.tx_index=activity.tx_index
+        )
+    ) history
+"#;
+
+/// Summary of each touched address: its settled history plus the rows above
+/// the settled height ($1) and the rows this repair rebuilt at or below it.
+/// An address without a settled history is summed in full.
+const EXPECTED_SUMMARIES: &str = r#"
+    SELECT touched.address,
+           COALESCE(settled.received,0)+recent.received+COALESCE(rebuilt.received,0)
+             -(COALESCE(settled.sent,0)+recent.sent+COALESCE(rebuilt.sent,0)) balance,
+           COALESCE(settled.received,0)+recent.received+COALESCE(rebuilt.received,0) received,
+           COALESCE(settled.sent,0)+recent.sent+COALESCE(rebuilt.sent,0) sent,
+           COALESCE(settled.tx_count,0)+recent.tx_count+COALESCE(rebuilt.tx_count,0) tx_count,
+           LEAST(settled.first_seen,recent.first_seen,rebuilt.first_seen) first_seen,
+           GREATEST(settled.last_seen,recent.last_seen,rebuilt.last_seen) last_seen
+    FROM integrity_touched_addresses touched
+    LEFT JOIN integrity_settled_history settled ON settled.address=touched.address
+    LEFT JOIN (
+      SELECT activity.address,SUM(value_out) received,SUM(value_in) sent,
+             COUNT(DISTINCT activity.txid)::bigint tx_count,
+             MIN(block_time) first_seen,MAX(block_time) last_seen
+      FROM address_transactions activity
+      WHERE activity.txid IN (SELECT txid FROM integrity_affected_txids)
+        AND activity.block_height <= $1
+      GROUP BY activity.address
+    ) rebuilt ON rebuilt.address=touched.address AND settled.address IS NOT NULL
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(SUM(value_out),0) received,COALESCE(SUM(value_in),0) sent,
+             COUNT(DISTINCT txid)::bigint tx_count,
+             MIN(block_time) first_seen,MAX(block_time) last_seen
+      FROM address_transactions activity
+      WHERE activity.address=touched.address
+        AND activity.block_height > CASE WHEN settled.address IS NULL THEN -1 ELSE $1 END
+    ) recent
+"#;
+
+/// Committed summaries of the given addresses ($1) that differ from their
+/// full movement history, or remain without any movement.
+const FULL_SUMMARY_MISMATCHES: &str = r#"
+    SELECT COUNT(*) FROM unnest($1::text[]) touched(address)
+    CROSS JOIN LATERAL (
+      SELECT SUM(value_out)-SUM(value_in) balance,
+             SUM(value_out) received,SUM(value_in) sent,
+             COUNT(DISTINCT txid)::bigint tx_count,
+             MIN(block_time) first_seen,MAX(block_time) last_seen
+      FROM address_transactions activity
+      WHERE activity.address=touched.address
+    ) expected
+    LEFT JOIN addresses summary ON summary.address=touched.address
+    WHERE CASE WHEN expected.tx_count = 0 THEN summary.address IS NOT NULL
+          ELSE summary.address IS NULL
+            OR summary.balance IS DISTINCT FROM expected.balance
+            OR summary.total_received IS DISTINCT FROM expected.received
+            OR summary.total_sent IS DISTINCT FROM expected.sent
+            OR summary.tx_count::bigint IS DISTINCT FROM expected.tx_count
+            OR summary.first_seen IS DISTINCT FROM expected.first_seen
+            OR summary.last_seen IS DISTINCT FROM expected.last_seen
+          END
+"#;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum IntegrityPhase {
     Audit,
@@ -262,9 +351,9 @@ pub(crate) async fn repair(
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     set_timeouts(&mut tx, lock_timeout_ms, statement_timeout_ms).await?;
 
-    // Everything up to the block-write lock only reads, so the live writer is
-    // never held up by table-wide preflights or range scans. They cover
-    // historical rows the live writer does not touch.
+    // Everything up to the block-write lock touches only historical rows the
+    // live writer never rewrites (scans, spent metadata, prevout values), so
+    // the live writer is not held up by them.
     let missing_exposures: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*) FROM transaction_outputs output
@@ -470,39 +559,6 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("spent metadata correction failed: {error}"))?;
 
-    for table in [
-        "integrity_affected_txids",
-        "integrity_touched_addresses",
-        "integrity_value_mismatch_txids",
-    ] {
-        sqlx::query(&format!("ANALYZE {table}"))
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| format!("analyze {table} failed: {error}"))?;
-    }
-
-    // Writes start here. Statements under the lock get their own bound so a
-    // repair cannot hold the live writer for long.
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(BLOCK_WRITE_LOCK)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| format!("indexer lock failed: {error}"))?;
-    set_timeouts(&mut tx, lock_timeout_ms, locked_statement_timeout_ms).await?;
-    sqlx::query(
-        r#"
-        DELETE FROM address_transactions activity
-        USING integrity_orphan_activity orphan
-        WHERE NOT orphan.transaction_exists
-          AND activity.address=orphan.address AND activity.txid=orphan.txid
-          AND activity.block_height=orphan.block_height
-          AND activity.tx_index=orphan.tx_index
-        "#,
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| format!("orphan activity removal failed: {error}"))?;
-
     sqlx::query(
         "UPDATE transaction_outputs SET address=NULL \
          WHERE $1 AND script_type IN ('pubkey','multisig') AND address IS NOT NULL",
@@ -512,14 +568,18 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("direct-script correction failed: {error}"))?;
 
+    // Historical inputs and transaction totals need no block-write lock
+    // either: the live writer never rewrites a stored transaction. Only
+    // inputs whose value or owner differs from their prevout are rewritten.
     sqlx::query(
         r#"
         UPDATE transaction_inputs input
-        SET prev_txid=previous.txid, prev_vout=previous.vout_index,
-            value=previous.value, address=previous.address
+        SET value=previous.value, address=previous.address
         FROM transaction_outputs previous
         WHERE input.txid IN (SELECT txid FROM integrity_affected_txids)
           AND previous.txid=input.prev_txid AND previous.vout_index=input.prev_vout
+          AND (input.value IS DISTINCT FROM previous.value
+            OR input.address IS DISTINCT FROM previous.address)
         "#,
     )
     .execute(&mut *tx)
@@ -549,6 +609,90 @@ pub(crate) async fn repair(
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("transaction total correction failed: {error}"))?;
+
+    // Owners of the rows rebuilt below, from the corrected inputs and outputs,
+    // so their settled history is summed before the lock too.
+    sqlx::query(
+        r#"
+        INSERT INTO integrity_touched_addresses
+        SELECT input.address FROM transaction_inputs input
+        WHERE input.txid IN (SELECT txid FROM integrity_affected_txids)
+          AND input.address IS NOT NULL
+        UNION
+        SELECT output.address FROM transaction_outputs output
+        WHERE output.txid IN (SELECT txid FROM integrity_affected_txids)
+          AND output.address IS NOT NULL
+        ON CONFLICT DO NOTHING
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("rebuilt owner scan failed: {error}"))?;
+
+    for table in [
+        "integrity_affected_txids",
+        "integrity_touched_addresses",
+        "integrity_value_mismatch_txids",
+        "integrity_orphan_activity",
+    ] {
+        sqlx::query(&format!("ANALYZE {table}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| format!("analyze {table} failed: {error}"))?;
+    }
+
+    let settled_height: i32 = sqlx::query_scalar(
+        "SELECT GREATEST(COALESCE(MAX(height),0)::bigint - $1, -1)::integer FROM blocks",
+    )
+    .bind(SETTLED_DEPTH_BLOCKS)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| format!("settled height query failed: {error}"))?;
+    sqlx::query(
+        r#"CREATE TEMP TABLE integrity_settled_history(
+          address text PRIMARY KEY,
+          received numeric NOT NULL,
+          sent numeric NOT NULL,
+          tx_count bigint NOT NULL,
+          first_seen bigint,
+          last_seen bigint
+        ) ON COMMIT DROP"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("settled history table failed: {error}"))?;
+    sqlx::query(SETTLED_HISTORY)
+        .bind(settled_height)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("settled history scan failed: {error}"))?;
+    sqlx::query("ANALYZE integrity_settled_history")
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("analyze integrity_settled_history failed: {error}"))?;
+
+    // Movement rows and summaries are shared with the live writer, so they
+    // change under the lock. Statements under it get their own bound so a
+    // repair cannot hold the live writer for long.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(BLOCK_WRITE_LOCK)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| format!("indexer lock failed: {error}"))?;
+    set_timeouts(&mut tx, lock_timeout_ms, locked_statement_timeout_ms).await?;
+    sqlx::query(
+        r#"
+        DELETE FROM address_transactions activity
+        USING integrity_orphan_activity orphan
+        WHERE NOT orphan.transaction_exists
+          AND activity.address=orphan.address AND activity.txid=orphan.txid
+          AND activity.block_height=orphan.block_height
+          AND activity.tx_index=orphan.tx_index
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| format!("orphan activity removal failed: {error}"))?;
 
     sqlx::query(
         "DELETE FROM address_transactions \
@@ -598,21 +742,23 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("rebuilt address scan failed: {error}"))?;
 
-    sqlx::query(
+    // Under the lock, only rows above the settled height and the rebuilt rows
+    // are read; a full history read of a busy address (1.4 million rows on
+    // testnet) held the live writer for seconds.
+    sqlx::query(&format!(
         r#"
         INSERT INTO addresses
           (address,balance,total_received,total_sent,tx_count,first_seen,last_seen,address_type,updated_at)
-        SELECT activity.address,SUM(value_out)-SUM(value_in),SUM(value_out),SUM(value_in),
-               COUNT(DISTINCT txid),MIN(block_time),MAX(block_time),'transparent',NOW()
-        FROM address_transactions activity
-        JOIN integrity_touched_addresses touched USING(address)
-        GROUP BY activity.address
+        SELECT address,balance,received,sent,tx_count,first_seen,last_seen,'transparent',NOW()
+        FROM ({EXPECTED_SUMMARIES}) expected
+        WHERE tx_count > 0
         ON CONFLICT(address) DO UPDATE SET
           balance=EXCLUDED.balance,total_received=EXCLUDED.total_received,
           total_sent=EXCLUDED.total_sent,tx_count=EXCLUDED.tx_count,
           first_seen=EXCLUDED.first_seen,last_seen=EXCLUDED.last_seen,updated_at=NOW()
-        "#,
-    )
+        "#
+    ))
+    .bind(settled_height)
     .execute(&mut *tx)
     .await
     .map_err(|error| format!("summary recompute failed: {error}"))?;
@@ -660,39 +806,42 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("activity verification failed: {error}"))?;
 
-    let summary_mismatches: i64 = sqlx::query_scalar(
-        r#"
-        WITH expected AS (
-          SELECT activity.address,SUM(value_out)-SUM(value_in) balance,
-                 SUM(value_out) received,SUM(value_in) sent,
-                 COUNT(DISTINCT txid)::bigint tx_count,
-                 MIN(block_time) first_seen,MAX(block_time) last_seen
-          FROM address_transactions activity
-          JOIN integrity_touched_addresses touched USING(address)
-          GROUP BY activity.address
-        )
-        SELECT COUNT(*) FROM expected
-        JOIN addresses summary USING(address)
-        WHERE summary.balance IS DISTINCT FROM expected.balance
-           OR summary.total_received IS DISTINCT FROM expected.received
-           OR summary.total_sent IS DISTINCT FROM expected.sent
-           OR summary.tx_count::bigint IS DISTINCT FROM expected.tx_count
-           OR summary.first_seen IS DISTINCT FROM expected.first_seen
-           OR summary.last_seen IS DISTINCT FROM expected.last_seen
-        "#,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| format!("summary verification failed: {error}"))?;
-
-    if activity_mismatches != 0 || summary_mismatches != 0 {
+    if activity_mismatches != 0 {
         return Err(format!(
-            "targeted repair verification failed: activity={activity_mismatches}, \
-             summaries={summary_mismatches}"
+            "targeted repair verification failed: activity={activity_mismatches}"
         ));
     }
 
-    tx.commit().await.map_err(|error| error.to_string())
+    let touched: Vec<String> =
+        sqlx::query_scalar("SELECT address FROM integrity_touched_addresses ORDER BY address")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| format!("touched address list failed: {error}"))?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+
+    // Full histories are compared after the lock is released, in one snapshot:
+    // the live writer commits movement rows and summaries together, so any
+    // committed state is consistent.
+    let mut check = pool.begin().await.map_err(|error| error.to_string())?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *check)
+        .await
+        .map_err(|error| format!("verification snapshot failed: {error}"))?;
+    set_timeouts(&mut check, lock_timeout_ms, statement_timeout_ms).await?;
+    let summary_mismatches: i64 = sqlx::query_scalar(FULL_SUMMARY_MISMATCHES)
+        .bind(&touched)
+        .fetch_one(&mut *check)
+        .await
+        .map_err(|error| format!("summary verification failed: {error}"))?;
+    check.rollback().await.map_err(|error| error.to_string())?;
+    if summary_mismatches != 0 {
+        return Err(format!(
+            "committed summaries differ from full history: summaries={summary_mismatches} \
+             of {} touched addresses",
+            touched.len()
+        ));
+    }
+    Ok(())
 }
 
 async fn set_timeouts(
