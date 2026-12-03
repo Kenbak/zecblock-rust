@@ -201,7 +201,8 @@ pub(crate) async fn run(
                 return Ok(());
             }
 
-            repair(
+            // An error here means nothing was committed.
+            let outcome = repair(
                 pool,
                 from,
                 to,
@@ -211,16 +212,36 @@ pub(crate) async fn run(
                 locked_statement_timeout_ms,
             )
             .await?;
-
-            let report = audit(pool, from, to, lock_timeout_ms, statement_timeout_ms).await?;
-            print_report(from, to, report);
-            if report.total() != 0 {
-                return Err(format!(
-                    "post-repair integrity audit found {} mismatches",
-                    report.total()
-                ));
+            let committed_failure = outcome.failure();
+            if committed_failure.is_none() {
+                println!(
+                    "repair run {} committed and verified ({} touched addresses)",
+                    outcome.run_id, outcome.touched
+                );
             }
-            Ok(())
+
+            // The audit runs even when the summary check failed, so the
+            // committed state of the range is always reported.
+            let audit_failure =
+                match audit(pool, from, to, lock_timeout_ms, statement_timeout_ms).await {
+                    Ok(report) => {
+                        print_report(from, to, report);
+                        (report.total() != 0).then(|| {
+                            format!(
+                                "post-repair integrity audit found {} mismatches",
+                                report.total()
+                            )
+                        })
+                    }
+                    Err(error) => Some(format!("post-repair integrity audit failed: {error}")),
+                };
+            let failures: Vec<String> =
+                committed_failure.into_iter().chain(audit_failure).collect();
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; "))
+            }
         }
     }
 }
@@ -347,7 +368,7 @@ pub(crate) async fn repair(
     lock_timeout_ms: u64,
     statement_timeout_ms: u64,
     locked_statement_timeout_ms: u64,
-) -> Result<(), String> {
+) -> Result<RepairOutcome, String> {
     let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
     set_timeouts(&mut tx, lock_timeout_ms, statement_timeout_ms).await?;
 
@@ -817,31 +838,130 @@ pub(crate) async fn repair(
             .fetch_all(&mut *tx)
             .await
             .map_err(|error| format!("touched address list failed: {error}"))?;
+    // Written in the repair transaction, so the record exists exactly when the
+    // writes do; it stays 'committed_unverified' until the full check settles.
+    let run_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO integrity_repair_runs
+          (from_height,to_height,range_summaries,touched_addresses)
+        VALUES ($1,$2,$3,$4)
+        RETURNING id
+        "#,
+    )
+    .bind(i64::from(from))
+    .bind(i64::from(to))
+    .bind(repair_range_summaries)
+    .bind(i32::try_from(touched.len()).map_err(|_| "too many touched addresses".to_string())?)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| format!("repair run record failed (is migration 053 applied?): {error}"))?;
     tx.commit().await.map_err(|error| error.to_string())?;
 
-    // Full histories are compared after the lock is released, in one snapshot:
-    // the live writer commits movement rows and summaries together, so any
-    // committed state is consistent.
+    // From here on the writes are committed: every failure is reported as
+    // "committed, not verified", never as a repair that did not happen.
+    let check =
+        full_summary_mismatches(pool, &touched, lock_timeout_ms, statement_timeout_ms).await;
+    let record_error = record_check(pool, run_id, &check).await.err();
+    Ok(RepairOutcome {
+        run_id,
+        touched: touched.len(),
+        check,
+        record_error,
+    })
+}
+
+/// Full histories are compared after the lock is released, in one snapshot:
+/// the live writer commits movement rows and summaries together, so any
+/// committed state is consistent.
+pub(crate) async fn full_summary_mismatches(
+    pool: &PgPool,
+    touched: &[String],
+    lock_timeout_ms: u64,
+    statement_timeout_ms: u64,
+) -> Result<i64, String> {
     let mut check = pool.begin().await.map_err(|error| error.to_string())?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *check)
         .await
         .map_err(|error| format!("verification snapshot failed: {error}"))?;
     set_timeouts(&mut check, lock_timeout_ms, statement_timeout_ms).await?;
-    let summary_mismatches: i64 = sqlx::query_scalar(FULL_SUMMARY_MISMATCHES)
-        .bind(&touched)
+    let mismatches: i64 = sqlx::query_scalar(FULL_SUMMARY_MISMATCHES)
+        .bind(touched)
         .fetch_one(&mut *check)
         .await
         .map_err(|error| format!("summary verification failed: {error}"))?;
     check.rollback().await.map_err(|error| error.to_string())?;
-    if summary_mismatches != 0 {
-        return Err(format!(
-            "committed summaries differ from full history: summaries={summary_mismatches} \
-             of {} touched addresses",
-            touched.len()
-        ));
-    }
+    Ok(mismatches)
+}
+
+/// Settles the run record. A check that errored leaves the status at
+/// 'committed_unverified' and keeps the reason.
+pub(crate) async fn record_check(
+    pool: &PgPool,
+    run_id: i64,
+    check: &Result<i64, String>,
+) -> Result<(), String> {
+    let query = match check {
+        Ok(mismatches) => sqlx::query(
+            r#"
+            UPDATE integrity_repair_runs
+            SET status=CASE WHEN $2=0 THEN 'verified' ELSE 'summary_mismatch' END,
+                summary_mismatches=$2,verification_error=NULL,checked_at=NOW()
+            WHERE id=$1
+            "#,
+        )
+        .bind(run_id)
+        .bind(*mismatches),
+        Err(error) => sqlx::query(
+            r#"
+            UPDATE integrity_repair_runs
+            SET verification_error=$2,checked_at=NOW()
+            WHERE id=$1 AND status='committed_unverified'
+            "#,
+        )
+        .bind(run_id)
+        .bind(error.as_str()),
+    };
+    query
+        .execute(pool)
+        .await
+        .map_err(|error| format!("run status update failed: {error}"))?;
     Ok(())
+}
+
+/// Result of a repair whose writes are committed.
+#[derive(Debug)]
+pub(crate) struct RepairOutcome {
+    pub(crate) run_id: i64,
+    pub(crate) touched: usize,
+    /// Touched summaries differing from full history, or why that is unknown.
+    pub(crate) check: Result<i64, String>,
+    /// Set when the run record could not be moved off 'committed_unverified'.
+    pub(crate) record_error: Option<String>,
+}
+
+impl RepairOutcome {
+    /// Why the committed repair is not a verified success, if it is not.
+    pub(crate) fn failure(&self) -> Option<String> {
+        let id = self.run_id;
+        let mut message = match &self.check {
+            Ok(0) => None,
+            Ok(mismatches) => Some(format!(
+                "repair run {id} committed, not verified: {mismatches} of {} touched address \
+                 summaries differ from full history",
+                self.touched
+            )),
+            Err(error) => Some(format!("repair run {id} committed, not verified: {error}")),
+        };
+        if let Some(error) = &self.record_error {
+            let note = format!("run {id} status left at committed_unverified: {error}");
+            message = Some(match message {
+                Some(message) => format!("{message}; {note}"),
+                None => format!("repair run {id} committed and verified, but {note}"),
+            });
+        }
+        message
+    }
 }
 
 async fn set_timeouts(
@@ -862,7 +982,45 @@ async fn set_timeouts(
 
 #[cfg(test)]
 mod tests {
-    use super::{AuditReport, IntegrityPhase};
+    use super::{AuditReport, IntegrityPhase, RepairOutcome};
+
+    fn outcome(check: Result<i64, String>, record_error: Option<&str>) -> RepairOutcome {
+        RepairOutcome {
+            run_id: 7,
+            touched: 3,
+            check,
+            record_error: record_error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_a_clean_recorded_check_is_success() {
+        assert_eq!(outcome(Ok(0), None).failure(), None);
+        assert_eq!(
+            outcome(Ok(2), None).failure().unwrap(),
+            "repair run 7 committed, not verified: 2 of 3 touched address summaries \
+             differ from full history"
+        );
+        assert_eq!(
+            outcome(Err("summary verification failed: timeout".into()), None)
+                .failure()
+                .unwrap(),
+            "repair run 7 committed, not verified: summary verification failed: timeout"
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_check_is_reported_as_unverified_status() {
+        assert_eq!(
+            outcome(Ok(0), Some("closed")).failure().unwrap(),
+            "repair run 7 committed and verified, but run 7 status left at \
+             committed_unverified: closed"
+        );
+        assert!(outcome(Err("snapshot".into()), Some("closed"))
+            .failure()
+            .unwrap()
+            .starts_with("repair run 7 committed, not verified: snapshot; run 7 status"));
+    }
 
     #[test]
     fn any_mismatch_fails_the_audit() {

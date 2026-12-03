@@ -1904,9 +1904,14 @@ async fn misplaced_activity_repair(settled: bool) {
         .unwrap();
     assert_eq!(before.orphan_activity, 2);
 
-    crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
+    let outcome = crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
         .await
         .unwrap();
+    assert_eq!(outcome.failure(), None);
+    assert_eq!(
+        repair_run_status(&pool, outcome.run_id).await,
+        ("verified".into(), Some(0), None)
+    );
     let after = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
         .await
         .unwrap();
@@ -1915,4 +1920,112 @@ async fn misplaced_activity_repair(settled: bool) {
     assert_eq!(address_row(&pool, &ghost).await.unwrap(), (100, 100, 0, 2));
 
     cleanup(&pool, from, tip, &[&owner, &ghost, &miner]).await;
+}
+
+async fn repair_run_status(pool: &PgPool, run_id: i64) -> (String, Option<i64>, Option<String>) {
+    sqlx::query_as(
+        "SELECT status, summary_mismatches, verification_error FROM integrity_repair_runs WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A summary that differs from full history after the commit is recorded as
+/// a mismatch, and a check that errors leaves the run committed_unverified.
+/// Runs as the CI writer role, so the summary is corrupted with plain DML.
+#[tokio::test]
+async fn integrity_repair_records_committed_check_outcomes() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (90_001_200u32, 90_001_201u32);
+    let owner = "tTEST9mismatchowner000000000000000a".to_string();
+    cleanup(&pool, from, to, &[&owner]).await;
+    let txid = |tag: &str| format!("{tag:0<64}");
+    let block = |height: u32| format!("{:0>64}", height % 1000 + 3000);
+
+    let fund = coinbase_to(txid("e1"), from, &block(from), vec![(owner.clone(), 100)]);
+    w.batch_insert_with_header_and_flows(
+        from,
+        &block(from),
+        1_700_300_000,
+        &[fund],
+        &[],
+        &header(1),
+    )
+    .await
+    .unwrap();
+    // A leftover row for a transaction that no longer exists makes the
+    // repair touch the owner.
+    sqlx::query(
+        r#"INSERT INTO address_transactions
+             (address, txid, block_height, tx_index, block_time, is_input, is_output, value_in, value_out)
+           VALUES ($1, $2, $3, 0, 1700300060, FALSE, TRUE, 0, 7)"#,
+    )
+    .bind(&owner)
+    .bind(txid("e9"))
+    .bind((from + 1) as i32)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(outcome.failure(), None);
+    assert_eq!(outcome.touched, 1);
+    assert_eq!(address_row(&pool, &owner).await.unwrap().0, 100);
+
+    // The committed summary drifts from full history before a later check.
+    sqlx::query("UPDATE addresses SET balance = balance + 1 WHERE address = $1")
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let touched = vec![owner.clone()];
+    let new_run = || async {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO integrity_repair_runs (from_height, to_height, range_summaries, touched_addresses) \
+             VALUES ($1, $2, FALSE, 1) RETURNING id",
+        )
+        .bind(i64::from(from))
+        .bind(i64::from(to))
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    let mismatch_run = new_run().await;
+    assert_eq!(
+        repair_run_status(&pool, mismatch_run).await,
+        ("committed_unverified".into(), None, None)
+    );
+    let check =
+        crate::commands::integrity::full_summary_mismatches(&pool, &touched, 5_000, 60_000).await;
+    assert_eq!(check, Ok(1));
+    crate::commands::integrity::record_check(&pool, mismatch_run, &check)
+        .await
+        .unwrap();
+    assert_eq!(
+        repair_run_status(&pool, mismatch_run).await,
+        ("summary_mismatch".into(), Some(1), None)
+    );
+
+    let errored_run = new_run().await;
+    let check: Result<i64, String> = Err("summary verification failed: timeout".into());
+    crate::commands::integrity::record_check(&pool, errored_run, &check)
+        .await
+        .unwrap();
+    assert_eq!(
+        repair_run_status(&pool, errored_run).await,
+        (
+            "committed_unverified".into(),
+            None,
+            Some("summary verification failed: timeout".into())
+        )
+    );
+
+    cleanup(&pool, from, to, &[&owner]).await;
 }
