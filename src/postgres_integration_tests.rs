@@ -1932,10 +1932,11 @@ async fn repair_run_status(pool: &PgPool, run_id: i64) -> (String, Option<i64>, 
     .unwrap()
 }
 
-/// A summary that differs from full history after the commit leaves the
-/// writes in place and the run recorded as a mismatch, never as a rollback.
+/// A summary that differs from full history after the commit is recorded as
+/// a mismatch, and a check that errors leaves the run committed_unverified.
+/// Runs as the CI writer role, so the summary is corrupted with plain DML.
 #[tokio::test]
-async fn integrity_repair_records_a_committed_summary_mismatch() {
+async fn integrity_repair_records_committed_check_outcomes() {
     let _serial = ROLLBACK_TESTS.lock().await;
     let pool = test_pool().await;
     let w = writer().await;
@@ -1956,8 +1957,8 @@ async fn integrity_repair_records_a_committed_summary_mismatch() {
     )
     .await
     .unwrap();
-    // A leftover row for a transaction that no longer exists makes the repair
-    // touch the owner; the trigger then corrupts the summary it writes.
+    // A leftover row for a transaction that no longer exists makes the
+    // repair touch the owner.
     sqlx::query(
         r#"INSERT INTO address_transactions
              (address, txid, block_height, tx_index, block_time, is_input, is_output, value_in, value_out)
@@ -1969,47 +1970,62 @@ async fn integrity_repair_records_a_committed_summary_mismatch() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::raw_sql(&format!(
-        r#"CREATE OR REPLACE FUNCTION integrity_test_skew() RETURNS trigger AS $$
-           BEGIN NEW.balance := NEW.balance + 1; RETURN NEW; END $$ LANGUAGE plpgsql;
-           DROP TRIGGER IF EXISTS integrity_test_skew ON addresses;
-           CREATE TRIGGER integrity_test_skew BEFORE UPDATE ON addresses
-             FOR EACH ROW WHEN (NEW.address = '{owner}') EXECUTE FUNCTION integrity_test_skew();"#
-    ))
-    .execute(&pool)
-    .await
-    .unwrap();
 
-    let result =
-        crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000).await;
-    sqlx::raw_sql(
-        "DROP TRIGGER IF EXISTS integrity_test_skew ON addresses; \
-         DROP FUNCTION IF EXISTS integrity_test_skew();",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    let outcome = result.unwrap();
+    let outcome = crate::commands::integrity::repair(&pool, from, to, false, 5_000, 60_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(outcome.failure(), None);
+    assert_eq!(outcome.touched, 1);
+    assert_eq!(address_row(&pool, &owner).await.unwrap().0, 100);
 
-    let failure = outcome.failure().unwrap();
-    assert!(
-        failure.contains("committed, not verified: 1 of 1 touched"),
-        "{failure}"
-    );
+    // The committed summary drifts from full history before a later check.
+    sqlx::query("UPDATE addresses SET balance = balance + 1 WHERE address = $1")
+        .bind(&owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let touched = vec![owner.clone()];
+    let new_run = || async {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO integrity_repair_runs (from_height, to_height, range_summaries, touched_addresses) \
+             VALUES ($1, $2, FALSE, 1) RETURNING id",
+        )
+        .bind(i64::from(from))
+        .bind(i64::from(to))
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    let mismatch_run = new_run().await;
     assert_eq!(
-        repair_run_status(&pool, outcome.run_id).await,
+        repair_run_status(&pool, mismatch_run).await,
+        ("committed_unverified".into(), None, None)
+    );
+    let check =
+        crate::commands::integrity::full_summary_mismatches(&pool, &touched, 5_000, 60_000).await;
+    assert_eq!(check, Ok(1));
+    crate::commands::integrity::record_check(&pool, mismatch_run, &check)
+        .await
+        .unwrap();
+    assert_eq!(
+        repair_run_status(&pool, mismatch_run).await,
         ("summary_mismatch".into(), Some(1), None)
     );
-    // The committed repair stays: the orphan row is gone and the summary
-    // holds the (skewed) recompute.
-    let orphan: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM address_transactions WHERE txid = $1")
-            .bind(txid("e9"))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(orphan, 0);
-    assert_eq!(address_row(&pool, &owner).await.unwrap().0, 101);
+
+    let errored_run = new_run().await;
+    let check: Result<i64, String> = Err("summary verification failed: timeout".into());
+    crate::commands::integrity::record_check(&pool, errored_run, &check)
+        .await
+        .unwrap();
+    assert_eq!(
+        repair_run_status(&pool, errored_run).await,
+        (
+            "committed_unverified".into(),
+            None,
+            Some("summary verification failed: timeout".into())
+        )
+    );
 
     cleanup(&pool, from, to, &[&owner]).await;
 }

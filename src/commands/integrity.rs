@@ -873,7 +873,7 @@ pub(crate) async fn repair(
 /// Full histories are compared after the lock is released, in one snapshot:
 /// the live writer commits movement rows and summaries together, so any
 /// committed state is consistent.
-async fn full_summary_mismatches(
+pub(crate) async fn full_summary_mismatches(
     pool: &PgPool,
     touched: &[String],
     lock_timeout_ms: u64,
@@ -896,7 +896,7 @@ async fn full_summary_mismatches(
 
 /// Settles the run record. A check that errored leaves the status at
 /// 'committed_unverified' and keeps the reason.
-async fn record_check(
+pub(crate) async fn record_check(
     pool: &PgPool,
     run_id: i64,
     check: &Result<i64, String>,
