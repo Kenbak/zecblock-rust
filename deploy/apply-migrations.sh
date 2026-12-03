@@ -67,6 +67,21 @@ fi
 
 applied=$(run_sql "SELECT version FROM schema_migrations ORDER BY version")
 
+# schema_migrations is shared with the explorer repository, whose migration 047
+# adds file identity (file_name, file_sha256). Where those columns exist, rows
+# are recorded with identity, and a version recorded for another file is an
+# error instead of being skipped as applied. Rust files from 053 on must carry
+# identity; older rows predate it and are trusted by number only.
+IDENTITY_SINCE=53
+has_identity=$(run_sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='schema_migrations' AND column_name IN ('file_name','file_sha256')" || echo 0)
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
 sql_files=()
 while IFS= read -r f; do
     sql_files+=("$f")
@@ -105,11 +120,17 @@ for filepath in "${sql_files[@]}"; do
         continue
     fi
     version_clean="$((10#$version))"
-    if echo "$applied" | grep -qx "$version_clean" 2>/dev/null; then
-        continue
-    fi
-    # Also check with leading zeros
-    if echo "$applied" | grep -qx "$version" 2>/dev/null; then
+    if echo "$applied" | grep -qx -e "$version_clean" -e "$version" 2>/dev/null; then
+        if [[ "$has_identity" == "2" ]] && (( version_clean >= IDENTITY_SINCE )); then
+            recorded=$(run_sql "SELECT COALESCE(file_name,'') || '|' || COALESCE(file_sha256,'') FROM schema_migrations WHERE version IN ('$version','$version_clean') LIMIT 1")
+            if [[ "$recorded" != "$filename|$(file_sha256 "$filepath")" ]]; then
+                echo "ERROR: version $version is recorded for a different file or content:" >&2
+                echo "  recorded: ${recorded:-<none>}" >&2
+                echo "  file:     $filename" >&2
+                echo "Renumber the migration; schema_migrations is shared with the explorer." >&2
+                exit 1
+            fi
+        fi
         continue
     fi
     pending+=("$filepath")
@@ -165,7 +186,11 @@ for filepath in "${pending[@]}"; do
     # SQL over stdin. The postgres OS account intentionally cannot traverse
     # /root, but still owns only the database process executing the DDL.
     if psql_cmd -v ON_ERROR_STOP=1 -X < "$filepath"; then
-        run_sql "INSERT INTO schema_migrations (version, description) VALUES ('$version', '$description') ON CONFLICT (version) DO NOTHING;"
+        if [[ "$has_identity" == "2" ]]; then
+            run_sql "INSERT INTO schema_migrations (version, description, file_name, file_sha256) VALUES ('$version', '$description', '$filename', '$(file_sha256 "$filepath")') ON CONFLICT (version) DO NOTHING;"
+        else
+            run_sql "INSERT INTO schema_migrations (version, description) VALUES ('$version', '$description') ON CONFLICT (version) DO NOTHING;"
+        fi
         echo "OK"
     else
         echo "FAILED" >&2

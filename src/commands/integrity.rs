@@ -854,7 +854,7 @@ pub(crate) async fn repair(
     .bind(i32::try_from(touched.len()).map_err(|_| "too many touched addresses".to_string())?)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|error| format!("repair run record failed (is migration 046 applied?): {error}"))?;
+    .map_err(|error| format!("repair run record failed (is migration 053 applied?): {error}"))?;
     tx.commit().await.map_err(|error| error.to_string())?;
 
     // From here on the writes are committed: every failure is reported as

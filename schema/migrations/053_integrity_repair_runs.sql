@@ -1,4 +1,4 @@
--- 046: Durable record of each committed `integrity repair`.
+-- 053: Durable record of each committed `integrity repair`.
 -- The repair commits its writes under the short block-write lock and checks the
 -- touched address summaries against full history afterwards, in a separate
 -- read-only snapshot. A row is written inside the repair transaction with
