@@ -8,17 +8,62 @@ use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, QueryBuilder};
 use std::collections::HashMap;
 use std::time::Instant;
 
-// ZIP-214 FPF/ZCG recipients are funding streams, not miner identities.
-// Exclude both networks; shielded miner recipients remain unknown.
-pub(crate) fn miner_address_candidate(address: Option<&str>) -> Option<String> {
-    address
-        .filter(|address| {
-            !matches!(
-                *address,
-                "t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow" | "t2HifwjUj9uyxr9bknR8LFuQbc98c3vkXtu"
-            )
-        })
-        .map(str::to_owned)
+/// Transparent coinbase recipients that are never a miner identity: ZIP-214
+/// funding streams and the one-time NU6.1 lockbox disbursement, on mainnet and
+/// testnet. The node reports the funding-stream addresses in
+/// `getblocksubsidy` (mainnet Major Grants moved from `t3cFfPt1…` to
+/// `t1MkHnkx…` at height 3,612,390); the disbursement addresses are the
+/// recipients of mainnet 3,146,400 and testnet 3,536,500.
+pub(crate) const NON_MINER_COINBASE_RECIPIENTS: &[&str] = &[
+    "t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow", // mainnet FPF/ZCG, Major Grants
+    "t1MkHnkxVjNpNbCrSs3AJ8J7ZSp6NTYiUcG", // mainnet Major Grants from 3,612,390
+    "t3ev37Q2uL1sfTsiJQJiWJoFzQpDhmnUwYo", // mainnet NU6.1 lockbox disbursement
+    "t2HifwjUj9uyxr9bknR8LFuQbc98c3vkXtu", // testnet FPF/ZCG, Major Grants
+    "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8", // testnet NU6.1 lockbox disbursement
+];
+
+/// Miner payout address of a coinbase transaction, or `None` when unknown.
+///
+/// The miner chooses every coinbase output, so the output order and the
+/// coinbase text prove nothing. The miner is the largest transparent output
+/// that is not a known funding-stream or lockbox recipient (ties go to the
+/// lower output index), and only when that output carries at least half of
+/// the value the coinbase distributes outside those recipients: transparent
+/// outputs plus value sent into shielded pools, and never less than the
+/// block's total fees when they are known. A miner can therefore credit a
+/// block to someone else's address only by paying them the majority of the
+/// reward (or forfeiting it). Shielded payouts, split payouts and
+/// unaddressed scripts stay unknown rather than being credited to a small
+/// output.
+pub(crate) fn coinbase_miner_address(
+    coinbase: &Transaction,
+    total_fees: Option<i64>,
+) -> Option<String> {
+    if !coinbase.vin.first().is_some_and(|input| input.is_coinbase) {
+        return None;
+    }
+    let is_miner_output = |out: &&crate::models::TransparentOutput| {
+        !out.address
+            .as_deref()
+            .is_some_and(|address| NON_MINER_COINBASE_RECIPIENTS.contains(&address))
+    };
+    let mut transparent: i128 = 0;
+    let mut best: Option<&crate::models::TransparentOutput> = None;
+    for out in coinbase.vout.iter().filter(is_miner_output) {
+        transparent += i128::from(out.value.max(0));
+        if out.value > 0 && best.is_none_or(|b| out.value > b.value) {
+            best = Some(out);
+        }
+    }
+    let shielded_out = coinbase
+        .shielded_value_balance()
+        .map_or(0, |balance| -i128::from(balance.min(0)));
+    let distributed = (transparent + shielded_out).max(i128::from(total_fees.unwrap_or(0).max(0)));
+    let best = best?;
+    if i128::from(best.value) * 2 < distributed {
+        return None;
+    }
+    best.address.clone()
 }
 
 /// Block writes at or above this duration log their phase breakdown at info
@@ -444,20 +489,11 @@ impl PostgresWriter {
         let block_size = serialized_block_size(tx_sizes, transactions.len())
             .ok_or_else(|| sqlx::Error::Protocol("block size overflow".to_string()))?;
 
-        // Miner address = first transparent coinbase output, except the known
-        // ZIP-214 FPF/ZCG funding-stream recipients. A shielded miner payout
-        // cannot be attributed without separate recipient extraction, so keep
-        // miner_address NULL rather than misattributing the funding stream.
-        let miner_address: Option<String> = transactions.first().and_then(|coinbase| {
-            if coinbase.vin.first().map(|v| v.is_coinbase).unwrap_or(false) {
-                coinbase
-                    .vout
-                    .first()
-                    .and_then(|out| miner_address_candidate(out.address.as_deref()))
-            } else {
-                None
-            }
-        });
+        // Miner address: see coinbase_miner_address. Output order and
+        // coinbase text are miner-chosen and never decide attribution.
+        let miner_address: Option<String> = transactions
+            .first()
+            .and_then(|coinbase| coinbase_miner_address(coinbase, total_fees));
 
         // Coinbase hex = script_sig of the coinbase input (miner's embedded data)
         let coinbase_hex: Option<String> = transactions.first().and_then(|coinbase| {
@@ -2508,18 +2544,158 @@ mod integrity_write_tests {
         assert_eq!(serialized_block_size(i32::MAX, 1), None);
     }
 
-    #[test]
-    fn funding_recipients_are_never_miner_candidates() {
-        use super::miner_address_candidate;
-        for address in [
-            "t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow",
-            "t2HifwjUj9uyxr9bknR8LFuQbc98c3vkXtu",
-        ] {
-            assert_eq!(miner_address_candidate(Some(address)), None);
+    fn coinbase_with(
+        outputs: &[(i64, Option<&str>)],
+        orchard_value_balance: i64,
+    ) -> crate::models::Transaction {
+        use crate::models::{TransparentInput, TransparentOutput};
+        crate::models::Transaction {
+            txid: "00".repeat(32),
+            block_height: 3_644_760,
+            block_hash: "11".repeat(32),
+            version: 5,
+            lock_time: 0,
+            expiry_height: None,
+            size: 200,
+            vin_count: 1,
+            vout_count: outputs.len() as u16,
+            transparent_value_in: 0,
+            transparent_value_out: outputs.iter().map(|(value, _)| value).sum(),
+            joinsplit_count: 0,
+            sapling_spends: 0,
+            sapling_outputs: 0,
+            orchard_actions: u16::from(orchard_value_balance != 0),
+            ironwood_actions: 0,
+            sapling_value_balance: 0,
+            orchard_value_balance,
+            ironwood_value_balance: 0,
+            sprout_value_balance: 0,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            fee: None,
+            vin: vec![TransparentInput {
+                txid: "00".repeat(32),
+                vout: u32::MAX,
+                address: None,
+                value: None,
+                is_coinbase: true,
+                script_sig: Some("03".to_owned()),
+            }],
+            vout: outputs
+                .iter()
+                .enumerate()
+                .map(|(n, (value, address))| TransparentOutput {
+                    n: n as u32,
+                    value: *value,
+                    address: address.map(str::to_owned),
+                    script_type: "pubkeyhash".to_owned(),
+                    script_pub_key: None,
+                    pubkey_exposures: Vec::new(),
+                })
+                .collect(),
         }
-        assert_eq!(miner_address_candidate(None), None);
-        let miner = "t1MKn34KBa8Xh4g8qU8psibBXvURafphVn7";
-        assert_eq!(miner_address_candidate(Some(miner)), Some(miner.to_owned()));
+    }
+
+    const MINER: &str = "t1SqwRAAdSig6dE4EBPLonAait219VmkUjP";
+    const POOL: &str = "t1MKn34KBa8Xh4g8qU8psibBXvURafphVn7";
+    const MG: &str = "t1MkHnkxVjNpNbCrSs3AJ8J7ZSp6NTYiUcG";
+
+    #[test]
+    fn miner_is_the_largest_non_funding_output() {
+        use super::coinbase_miner_address;
+        // Mainnet 3,644,760: miner first, Major Grants second.
+        let tx = coinbase_with(&[(41_739_799, Some(MINER)), (4_166_666, Some(MG))], 0);
+        assert_eq!(
+            coinbase_miner_address(&tx, Some(182_826)),
+            Some(MINER.to_owned())
+        );
+        // Order does not matter.
+        let tx = coinbase_with(&[(4_166_666, Some(MG)), (41_739_799, Some(MINER))], 0);
+        assert_eq!(
+            coinbase_miner_address(&tx, Some(182_826)),
+            Some(MINER.to_owned())
+        );
+    }
+
+    #[test]
+    fn one_zatoshi_output_zero_to_a_pool_address_does_not_spoof_attribution() {
+        use super::coinbase_miner_address;
+        let tx = coinbase_with(
+            &[
+                (1, Some(POOL)),
+                (4_166_666, Some(MG)),
+                (41_739_798, Some(MINER)),
+            ],
+            0,
+        );
+        assert_eq!(
+            coinbase_miner_address(&tx, Some(182_826)),
+            Some(MINER.to_owned())
+        );
+        // Paying the pool tiny outputs while the reward goes shielded leaves
+        // the block unknown instead of crediting the pool.
+        let tx = coinbase_with(&[(1, Some(POOL)), (4_166_666, Some(MG))], -41_739_798);
+        assert_eq!(coinbase_miner_address(&tx, None), None);
+    }
+
+    #[test]
+    fn funding_streams_and_lockbox_disbursement_are_never_the_miner() {
+        use super::{coinbase_miner_address, NON_MINER_COINBASE_RECIPIENTS};
+        // Mainnet 3,612,419: shielded miner payout, only Major Grants is transparent.
+        let tx = coinbase_with(&[(4_166_666, Some(MG))], -41_676_308);
+        assert_eq!(coinbase_miner_address(&tx, Some(24_100)), None);
+        // Mainnet 3,480,541: same with the earlier FPF/ZCG address.
+        let tx = coinbase_with(
+            &[(12_500_000, Some("t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow"))],
+            -125_176_925,
+        );
+        assert_eq!(coinbase_miner_address(&tx, None), None);
+        // Mainnet 3,146,400: ten 7,875-ZEC lockbox disbursement outputs.
+        let mut outputs = vec![
+            (125_000_000, Some("t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak")),
+            (12_500_000, Some("t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow")),
+        ];
+        outputs.extend(std::iter::repeat_n(
+            (787_500_000_000, Some("t3ev37Q2uL1sfTsiJQJiWJoFzQpDhmnUwYo")),
+            10,
+        ));
+        let tx = coinbase_with(&outputs, 0);
+        assert_eq!(
+            coinbase_miner_address(&tx, None),
+            Some("t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak".to_owned())
+        );
+        for address in NON_MINER_COINBASE_RECIPIENTS {
+            let tx = coinbase_with(&[(100, Some(address))], 0);
+            assert_eq!(coinbase_miner_address(&tx, None), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn split_unaddressed_or_underclaimed_payouts_stay_unknown() {
+        use super::coinbase_miner_address;
+        // Three equal payouts: none carries half of the reward.
+        let tx = coinbase_with(
+            &[
+                (10, Some(MINER)),
+                (10, Some(POOL)),
+                (10, Some("t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak")),
+            ],
+            0,
+        );
+        assert_eq!(coinbase_miner_address(&tx, None), None);
+        // Largest output has no address (nonstandard script).
+        let tx = coinbase_with(&[(40_000_000, None), (100, Some(POOL))], 0);
+        assert_eq!(coinbase_miner_address(&tx, None), None);
+        // Exactly half is enough; ties go to the lower output index.
+        let tx = coinbase_with(&[(50, Some(MINER)), (50, Some(POOL))], 0);
+        assert_eq!(coinbase_miner_address(&tx, None), Some(MINER.to_owned()));
+        // Known fees floor the denominator when the coinbase claims less.
+        let tx = coinbase_with(&[(1, Some(POOL))], 0);
+        assert_eq!(coinbase_miner_address(&tx, Some(10_000)), None);
+        // A non-coinbase transaction never yields a miner.
+        let mut tx = coinbase_with(&[(100, Some(MINER))], 0);
+        tx.vin[0].is_coinbase = false;
+        assert_eq!(coinbase_miner_address(&tx, None), None);
     }
 
     #[test]

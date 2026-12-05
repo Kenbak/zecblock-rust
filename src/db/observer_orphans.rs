@@ -12,7 +12,7 @@
 //! release decision. This job never writes canonical chain or accounting tables.
 
 use crate::config::Network;
-use crate::db::postgres::{block_total_fees, miner_address_candidate, PostgresWriter};
+use crate::db::postgres::{block_total_fees, coinbase_miner_address, PostgresWriter};
 use crate::db::ParsedBlockHeader;
 use crate::indexer::TransactionParser;
 use crate::models::Transaction;
@@ -271,10 +271,7 @@ fn coinbase_facts(transactions: &[Transaction]) -> (Option<String>, Option<Strin
     else {
         return (None, None);
     };
-    let miner = coinbase
-        .vout
-        .first()
-        .and_then(|out| miner_address_candidate(out.address.as_deref()));
+    let miner = coinbase_miner_address(coinbase, block_total_fees(transactions).ok().flatten());
     let script = coinbase.vin.first().and_then(|v| v.script_sig.clone());
     (miner, script)
 }
