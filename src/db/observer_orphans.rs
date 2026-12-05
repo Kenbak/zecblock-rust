@@ -519,6 +519,7 @@ pub async fn archive_pass(
     let network_name = match network {
         Network::Mainnet => "mainnet",
         Network::Testnet => "testnet",
+        Network::Regtest => "regtest",
     };
     let mut summary = ArchiveSummary {
         dry_run: options.dry_run,
