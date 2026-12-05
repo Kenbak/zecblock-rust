@@ -1241,9 +1241,9 @@ impl DatabaseSink {
             0,
             network,
         )?;
-        let miner = super::postgres::miner_address_candidate(
-            parsed.vout.first().and_then(|v| v.address.as_deref()),
-        );
+        // Fees are unknown here without prevouts; the coinbase's own
+        // distribution still bounds the majority rule.
+        let miner = super::postgres::coinbase_miner_address(&parsed, None);
         let tag = parsed.vin.first().and_then(|v| v.script_sig.as_deref());
         Ok(VerifiedBlock {
             miner,
