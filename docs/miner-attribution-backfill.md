@@ -61,5 +61,21 @@ batches (about 110 s per batch for recent heights; 571 s in total).
    1,000 of the tip take the indexer's per-height block-writer advisory lock.
    A batch only updates rows whose value changes, and rerunning it is a no-op.
 4. Rerun the dry run over the full range; every row must report `same`.
-5. Refresh derived miner data (pool distribution caches and the miner
+5. Recompute orphan and captured blocks with
+   `scripts/miner-attribution-backfill-orphans.sql` (dry run by default,
+   `-v apply=1` to write, one transaction):
+   - `orphaned_blocks` and `observer_orphan_blocks` apply the rule to their own
+     archived coinbase outputs;
+   - `captured_blocks` copies the canonical `blocks` value for a canonical hash
+     and the orphan archive value otherwise; a row with neither that stores an
+     excluded recipient becomes NULL.
+
+   It must run after step 3, because canonical captured rows copy `blocks`.
+   Mainnet dry run on 2026-12-05 (before step 3, about 2 s): `orphaned_blocks`
+   564 unchanged; `observer_orphan_blocks` 10 to NULL (the Major Grants
+   address on shielded-payout orphans, 3,618,526–3,640,659) and 722 unchanged;
+   `captured_blocks` holds 2,229 rows with the Major Grants address
+   (3,612,419–3,644,804), which follow `blocks` and the archives once those are
+   corrected.
+6. Refresh derived miner data (pool distribution caches and the miner
    behaviour and destination snapshots) from the corrected rows.
