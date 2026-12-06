@@ -921,6 +921,7 @@ mod tests {
             orchard_anchor: None,
             ironwood_anchor: None,
             fee: None,
+            v7_fee: None,
             vin,
             vout: Vec::new(),
         };
