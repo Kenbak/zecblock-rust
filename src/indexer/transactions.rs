@@ -75,7 +75,10 @@ impl TransactionParser {
         // A v7 (ZIP 248) coinbase has a coinbase bundle and no coinbase input.
         // Keep one synthetic coinbase input so the rest of the pipeline, which
         // identifies a coinbase by its single coinbase input, sees it as before.
-        if tx.v7_coinbase().is_some() {
+        // Its `coinbase_data` is the miner's free-form data, which the legacy
+        // coinbase input's script carried; keep it as that input's script so
+        // miner tags, pool names and mining-software detection keep working.
+        if let Some(coinbase) = tx.v7_coinbase() {
             is_coinbase = true;
             vin.push(TransparentInput {
                 txid: "0".repeat(64),
@@ -83,7 +86,7 @@ impl TransactionParser {
                 address: None,
                 value: None,
                 is_coinbase: true,
-                script_sig: None,
+                script_sig: Some(hex::encode(coinbase.coinbase_data())),
             });
         }
 
@@ -342,6 +345,15 @@ impl TransactionParser {
             None
         };
 
+        let v7_fee = if is_coinbase {
+            None
+        } else {
+            tx.v7_fields()
+                .map(|fields| i64::from(fields.value_deltas.fee).checked_neg())
+                .map(|fee| fee.ok_or_else(|| format!("v7 fee overflow for {}", txid)))
+                .transpose()?
+        };
+
         Ok(Transaction {
             txid,
             block_height,
@@ -365,6 +377,7 @@ impl TransactionParser {
             sprout_value_balance,
             orchard_anchor,
             ironwood_anchor,
+            v7_fee,
             fee,
             vin,
             vout,
@@ -853,6 +866,9 @@ mod tests {
         );
         assert_eq!(tx.version, 7);
         assert!(!tx.is_coinbase());
+        // The fee bundle's delta is -500: the stated fee, not one derived from
+        // balances, since v7 also carries a ZIP 233 NSM delta.
+        assert_eq!(tx.v7_fee, Some(500));
 
         assert_eq!(tx.vin.len(), 2);
         assert_eq!(tx.vin_count, 2);
@@ -893,6 +909,7 @@ mod tests {
             "287061683c0c9e6b0594713d0ebca3da2e5bf9368df7a147b149ec3daaf84483"
         );
         assert_eq!(tx.version, 7);
+        assert_eq!(tx.v7_fee, Some(100));
         assert_eq!(tx.vin.len(), 1);
         assert_eq!(tx.vin[0].txid, "01".repeat(32));
         assert_eq!(tx.vin[0].vout, 0);

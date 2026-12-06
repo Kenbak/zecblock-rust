@@ -39,6 +39,13 @@ pub struct Transaction {
     pub orchard_anchor: Option<String>,
     pub ironwood_anchor: Option<String>,
 
+    /// A v7 (ZIP 248) transaction's fee as its fee bundle states it (the
+    /// negated fee delta). The v7 value pool registry also carries a ZIP 233
+    /// NSM delta, so the fee no longer follows from transparent and shielded
+    /// balances alone. `None` before v7 and for a coinbase.
+    #[serde(default)]
+    pub v7_fee: Option<i64>,
+
     // Computed
     pub fee: Option<i64>,
 
@@ -70,6 +77,9 @@ impl Transaction {
     pub fn compute_fee(&self) -> Result<Option<i64>, String> {
         if self.is_coinbase() {
             return Ok(None);
+        }
+        if let Some(fee) = self.v7_fee {
+            return Ok((fee >= 0).then_some(fee));
         }
         let fee = self
             .shielded_value_balance()

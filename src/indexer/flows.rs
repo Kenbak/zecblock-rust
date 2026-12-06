@@ -32,6 +32,7 @@ mod tests {
             sprout_value_balance: 0,
             orchard_anchor: None,
             ironwood_anchor: None,
+            v7_fee: None,
             fee: Some(1000),
             vin: vec![TransparentInput {
                 txid: "prev".to_string(),
@@ -78,6 +79,7 @@ mod tests {
             sprout_value_balance: 0,
             orchard_anchor: None,
             ironwood_anchor: None,
+            v7_fee: None,
             fee: Some(10000),
             vin: vec![],
             vout: vec![],

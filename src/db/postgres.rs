@@ -2572,6 +2572,7 @@ mod integrity_write_tests {
             sprout_value_balance: 0,
             orchard_anchor: None,
             ironwood_anchor: None,
+            v7_fee: None,
             fee: None,
             vin: vec![TransparentInput {
                 txid: "00".repeat(32),
