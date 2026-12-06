@@ -41,6 +41,60 @@ pub(crate) struct IndexerStatus {
     pending_work_since: Option<u64>,
     live_metrics: Option<LiveMetrics>,
     failure: FailureState,
+    /// Upgrades the node reports whose consensus branch ID this build's
+    /// transaction parser does not know. Blocks from such an upgrade's height
+    /// would stop the indexer, so they are flagged before activation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unparseable_upgrades: Vec<UnparseableUpgrade>,
+}
+
+/// A network upgrade the serving node reports that the compiled parser cannot read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct UnparseableUpgrade {
+    branch_id: String,
+    name: String,
+    activation_height: Option<u64>,
+    status: String,
+}
+
+/// Returns the upgrades in a `getblockchaininfo` response whose branch ID the
+/// compiled `zakura-chain` parser does not know.
+///
+/// The node's `upgrades` object is keyed by branch ID in hex. `disabled`
+/// entries are skipped. A known branch ID does not prove that every new
+/// transaction format of that upgrade parses (for example a changed v7 version
+/// group ID); it only rules out the case where the parser has no such upgrade.
+pub(crate) fn unparseable_upgrades(info: &serde_json::Value) -> Vec<UnparseableUpgrade> {
+    let Some(upgrades) = info.get("upgrades").and_then(|u| u.as_object()) else {
+        return Vec::new();
+    };
+    let mut unknown: Vec<UnparseableUpgrade> = upgrades
+        .iter()
+        .filter_map(|(branch, upgrade)| {
+            let status = upgrade
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("unknown");
+            if status == "disabled" {
+                return None;
+            }
+            let known = u32::from_str_radix(branch, 16)
+                .ok()
+                .is_some_and(|id| zakura_chain::parameters::NetworkUpgrade::try_from(id).is_ok());
+            (!known).then(|| UnparseableUpgrade {
+                branch_id: branch.clone(),
+                name: upgrade
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("unnamed")
+                    .to_string(),
+                activation_height: upgrade.get("activationheight").and_then(|h| h.as_u64()),
+                status: status.to_string(),
+            })
+        })
+        .collect();
+    unknown.sort_by_key(|u| u.activation_height);
+    unknown
 }
 
 #[derive(Debug)]
@@ -174,6 +228,20 @@ fn assess_health(
         }
     }
 
+    for upgrade in &status.unparseable_upgrades {
+        reasons.push(format!(
+            "node reports {} {} at height {} (branch {}), which this indexer's parser cannot read",
+            upgrade.status,
+            upgrade.name,
+            upgrade
+                .activation_height
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            upgrade.branch_id
+        ));
+        reason_codes.push("upgrade_unparseable");
+    }
+
     HealthAssessment {
         healthy: reasons.is_empty(),
         reasons,
@@ -247,7 +315,17 @@ async fn collect_status(config: &Config) -> Result<IndexerStatus, String> {
             parse_optional_u32(state.get("consecutive_failure_count").cloned()).unwrap_or(0);
     }
 
-    let (chain_tip, chain_tip_source) = match crate::db::ZebraRpc::from_env() {
+    let rpc = crate::db::ZebraRpc::from_env();
+    // Without RPC, `rpc_unavailable` already fails health; upgrades stay unchecked.
+    let unparseable_upgrades = match &rpc {
+        Ok(rpc) => rpc
+            .get_blockchain_info()
+            .await
+            .map(|info| unparseable_upgrades(&info))
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let (chain_tip, chain_tip_source) = match rpc {
         Ok(rpc) => match rpc.get_block_count().await {
             Ok(tip) => (tip as u32, "rpc".to_string()),
             Err(_) => match last_seen_rpc_tip {
@@ -283,6 +361,7 @@ async fn collect_status(config: &Config) -> Result<IndexerStatus, String> {
         pending_work_since,
         live_metrics,
         failure,
+        unparseable_upgrades,
     })
 }
 
@@ -465,7 +544,10 @@ pub(crate) async fn check_health(
 
 #[cfg(test)]
 mod health_tests {
-    use super::{assess_health, FailureState, IndexerStatus, LiveMetrics};
+    use super::{
+        assess_health, unparseable_upgrades, FailureState, IndexerStatus, LiveMetrics,
+        UnparseableUpgrade,
+    };
 
     const NOW: u64 = 1_710_000_300;
 
@@ -501,7 +583,45 @@ mod health_tests {
                 timestamp: None,
                 consecutive_failures,
             },
+            unparseable_upgrades: Vec::new(),
         }
+    }
+
+    #[test]
+    fn known_upgrades_including_nu8_are_parseable() {
+        // pqnet getblockchaininfo shape: NU6.3, NU7 and NU8 active.
+        let info = serde_json::json!({ "upgrades": {
+            "37a5165b": { "name": "NU6.3", "activationheight": 2, "status": "active" },
+            "77190ad9": { "name": "NU7", "activationheight": 2, "status": "active" },
+            "42e13092": { "name": "NU8", "activationheight": 2, "status": "active" },
+        }});
+        assert!(unparseable_upgrades(&info).is_empty());
+        assert!(unparseable_upgrades(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn health_fails_when_the_node_schedules_an_upgrade_the_parser_cannot_read() {
+        let info = serde_json::json!({ "upgrades": {
+            "77190ad9": { "name": "NU7", "activationheight": 3543405, "status": "active" },
+            "deadbeef": { "name": "NU9", "activationheight": 4000000, "status": "pending" },
+            "0badf00d": { "name": "Old", "activationheight": 1, "status": "disabled" },
+        }});
+        let unknown = unparseable_upgrades(&info);
+        assert_eq!(
+            unknown,
+            vec![UnparseableUpgrade {
+                branch_id: "deadbeef".to_string(),
+                name: "NU9".to_string(),
+                activation_height: Some(4_000_000),
+                status: "pending".to_string(),
+            }]
+        );
+        let mut status = sample_status(Some(0), 0);
+        status.unparseable_upgrades = unknown;
+        let assessment = assess_health(&status, 3, 0, 600, 5_000, NOW);
+        assert!(!assessment.healthy);
+        assert_eq!(assessment.reason_codes, vec!["upgrade_unparseable"]);
+        assert!(assessment.reasons[0].contains("pending NU9 at height 4000000"));
     }
 
     #[test]
