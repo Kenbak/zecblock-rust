@@ -928,6 +928,6 @@ mod tests {
         assert_eq!(script_type, "pq_bonsai");
         assert_eq!(key, format!("0001{}", "28".repeat(32)));
         let parsed = PqAddress::parse(&address, NetworkKind::Testnet).unwrap();
-        assert_eq!(parsed.lock(), lock);
+        assert_eq!(parsed.lock(), Some(lock));
     }
 }
