@@ -2380,6 +2380,8 @@ CREATE INDEX idx_tx_inputs_prev_tx ON public.transaction_inputs USING btree (pre
 -- Name: idx_tx_outputs_address; Type: INDEX; Schema: public; Owner: zcash_user
 --
 
+CREATE INDEX idx_transaction_outputs_bonsai_history ON public.transaction_outputs USING btree (txid) INCLUDE (value, spent_txid) WHERE (script_type = 'pq_bonsai'::text);
+
 CREATE INDEX idx_transaction_outputs_bonsai_unspent ON public.transaction_outputs USING btree (address) INCLUDE (value) WHERE ((script_type = 'pq_bonsai'::text) AND (spent = false));
 
 CREATE INDEX idx_tx_outputs_address ON public.transaction_outputs USING btree (address) WHERE (address IS NOT NULL);

@@ -4,7 +4,8 @@
 --    transparent UTXO set (draft NU8 PQ transparent ZIP), and the node's
 --    getblockchaininfo reports no separate pool for them. The explorer sums
 --    unspent `pq_bonsai` outputs instead; this partial index keeps that sum
---    and per-address lookups off the full outputs table.
+--    and per-address lookups off the full outputs table. A second partial
+--    index covers all Bonsai outputs for the supply history.
 -- 2. Orchard -> Ironwood migrations in v7. NU8 transactions are v7, so the
 --    explorer's migration predicate becomes `version >= 6`. This index covers
 --    that predicate; 017's `version = 6` index can be dropped once the explorer
@@ -17,6 +18,14 @@ ON public.transaction_outputs (address)
 INCLUDE (value)
 WHERE script_type = 'pq_bonsai'
   AND spent = false;
+
+-- Every Bonsai output, spent or not, with its creating and spending txids:
+-- the explorer derives the exact daily post-quantum supply history from these
+-- (created on the creating tx's day, removed on the spending tx's day).
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_transaction_outputs_bonsai_history
+ON public.transaction_outputs (txid)
+INCLUDE (value, spent_txid)
+WHERE script_type = 'pq_bonsai';
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_transactions_ironwood_migration_query_v6plus
 ON public.transactions (block_height ASC, txid ASC)
