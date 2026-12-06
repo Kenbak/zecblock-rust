@@ -43,7 +43,7 @@ pub struct Transaction {
     /// negated fee delta). The v7 value pool registry also carries a ZIP 233
     /// NSM delta, so the fee no longer follows from transparent and shielded
     /// balances alone. `None` before v7 and for a coinbase.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v7_fee: Option<i64>,
 
     // Computed
