@@ -834,7 +834,7 @@ mod tests {
 
     /// Two PQ inputs and two PQ outputs, no legacy entries.
     const V7_PQ_ONLY: &str = concat!(
-        "07000080f7ffffff9230e14264000000020000f40100000000000005000cfeffffffffffff010000",
+        "0700008020a387879230e14264000000020000f40100000000000005000cfeffffffffffff010000",
         "ac000002020202020202020202020202020202020202020202020202020202020202020205000000",
         "feffffff030303030303030303030303030303030303030303030303030303030303030301000000",
         "00000000029001000000000000000111111111111111111111111111111111111111111111111111",
@@ -844,7 +844,7 @@ mod tests {
 
     /// One legacy input funding two PQ outputs, no legacy outputs.
     const V7_PQ_OUTPUTS: &str = concat!(
-        "07000080f7ffffff9230e14264000000020000640000000000000005009cffffffffffffff010000",
+        "0700008020a387879230e14264000000020000640000000000000005009cffffffffffffff010000",
         "8401010101010101010101010101010101010101010101010101010101010101010100000000ffff",
         "ffff0000029001000000000000000155555555555555555555555555555555555555555555555555",
         "55555555555555f40100000000000000016666666666666666666666666666666666666666666666",
@@ -859,10 +859,10 @@ mod tests {
     #[test]
     fn v7_pq_only_transaction_lists_pq_inputs_and_outputs() {
         let tx = parse_vector(V7_PQ_ONLY, Network::Regtest);
-        // Display (reversed) order of Common's internal-order txid f5682e9d…d78c.
+        // Display (reversed) order of Common's internal-order txid d765acc7…093d.
         assert_eq!(
             tx.txid,
-            "8cd7019f648ba4c343c931b6178cb985a4293dc7ecd1d0ef3977cf5b9d2e68f5"
+            "3d099639dff620b38b55155546126165ad7436a0b1abe28655c27604c7ac65d7"
         );
         assert_eq!(tx.version, 7);
         assert!(!tx.is_coinbase());
@@ -903,10 +903,10 @@ mod tests {
     #[test]
     fn v7_pq_outputs_follow_legacy_outputs_and_use_the_network_prefix() {
         let tx = parse_vector(V7_PQ_OUTPUTS, Network::Testnet);
-        // Display (reversed) order of Common's internal-order txid 8344f8aa…7028.
+        // Display (reversed) order of Common's internal-order txid 4feb6f42…449e.
         assert_eq!(
             tx.txid,
-            "287061683c0c9e6b0594713d0ebca3da2e5bf9368df7a147b149ec3daaf84483"
+            "9e44c12f29218d1fee4c0743f4095e6a11d1bd0331a8eee31820ceb6426feb4f"
         );
         assert_eq!(tx.version, 7);
         assert_eq!(tx.v7_fee, Some(100));
