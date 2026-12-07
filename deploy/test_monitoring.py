@@ -179,6 +179,17 @@ class HostTextfileTests(unittest.TestCase):
                     self.assertFalse(os.path.exists(os.path.join(out, 'zecblock_api.prom')))
                     self.assertIn('zecblock_api_metrics_relay_ok 0', m.render())
 
+    def test_api_metrics_rejection_removes_previous_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            host.write_atomic(d, 'zecblock_api.prom', self.API_SAMPLE_TEXT)
+            src = os.path.join(d, 'src.prom')
+            with open(src, 'w') as f:
+                f.write('node_cpu_seconds_total 5\n')
+            m = host.Metrics()
+            host.relay_api_metrics(m, src, d)
+            self.assertFalse(os.path.exists(os.path.join(d, 'zecblock_api.prom')))
+            self.assertIn('zecblock_api_metrics_relay_ok 0', m.render())
+
     def test_api_metrics_allowlist_is_exact(self):
         self.assertTrue(host.valid_api_metrics(self.API_SAMPLE_TEXT))
         for line in ('zecblock_api_metrics_relay_ok 1',

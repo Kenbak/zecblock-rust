@@ -307,22 +307,28 @@ def read_api_source(source):
 def relay_api_metrics(m, source, directory):
     """Copy the API's own counters into the collector directory, or remove a stale copy."""
     target = os.path.join(directory, API_OUTPUT)
-    try:
-        raw = read_api_source(source)
-    except FileNotFoundError:
+
+    def remove_copy():
         try:
             os.unlink(target)
         except FileNotFoundError:
             pass
+
+    raw = None
+    try:
+        raw = read_api_source(source)
+    except FileNotFoundError:
+        remove_copy()
         return
     except (OSError, ValueError):
-        m.add('zecblock_api_metrics_relay_ok', 0, 'API traffic counters were copied for the collector (1) or rejected (0).')
-        return
-    text = raw.decode('utf-8', errors='replace')
-    ok = valid_api_metrics(text)
+        pass
+    text = raw.decode('utf-8', errors='replace') if raw is not None else ''
+    ok = raw is not None and valid_api_metrics(text)
     m.add('zecblock_api_metrics_relay_ok', int(ok), 'API traffic counters were copied for the collector (1) or rejected (0).')
     if ok:
         write_atomic(directory, API_OUTPUT, text if text.endswith('\n') else text + '\n')
+    else:
+        remove_copy()  # never leave an older copy published after a rejection
 
 
 def main(argv=None):
