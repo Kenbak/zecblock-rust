@@ -82,6 +82,28 @@ const _: () = assert!(ADDRESS_LOCK_BUCKETS.is_power_of_two());
 /// Stable bucket for one address: the first four bytes of SHA-256(address),
 /// masked to `ADDRESS_LOCK_BUCKETS`. It is independent of the PostgreSQL and
 /// Rust versions, so every writer binary maps an address to the same bucket.
+/// The `addresses.address_type` for a transparent-protocol address. NU8
+/// post-quantum (Bonsai) addresses (`tu1`, `tutest1`, `turegtest1`) are
+/// stored as `post_quantum`; every other address the indexer writes is a
+/// legacy transparent one. Keep in step with [`ADDRESS_TYPE_SQL_CASE`].
+pub fn address_type_for(address: &str) -> &'static str {
+    if address.starts_with("tu1")
+        || address.starts_with("tutest1")
+        || address.starts_with("turegtest1")
+    {
+        "post_quantum"
+    } else {
+        "transparent"
+    }
+}
+
+/// SQL form of [`address_type_for`], with `{col}` replaced by the address column.
+pub const ADDRESS_TYPE_SQL_CASE: &str = "CASE WHEN {col} LIKE 'tu1%' OR {col} LIKE 'tutest1%' OR {col} LIKE 'turegtest1%' THEN 'post_quantum' ELSE 'transparent' END";
+
+pub fn address_type_sql(col: &str) -> String {
+    ADDRESS_TYPE_SQL_CASE.replace("{col}", col)
+}
+
 pub(crate) fn address_lock_bucket(address: &str) -> i32 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(address.as_bytes());
@@ -1309,7 +1331,7 @@ impl PostgresWriter {
                     .push_bind(delta.txids.len() as i32)
                     .push_bind(block_time as i64)
                     .push_bind(block_time as i64)
-                    .push_bind("transparent");
+                    .push_bind(address_type_for(address));
             });
             query.push(
                 " ON CONFLICT(address) DO UPDATE SET \
@@ -1401,7 +1423,7 @@ impl PostgresWriter {
 
         self.lock_addresses_for_write(db_tx, &addresses).await?;
 
-        sqlx::query(
+        sqlx::query(&format!(
             r#"
             INSERT INTO addresses (
                 address, balance, total_received, total_sent,
@@ -1415,7 +1437,7 @@ impl PostgresWriter {
                 COUNT(DISTINCT activity.txid),
                 MIN(activity.block_time),
                 MAX(activity.block_time),
-                'transparent',
+                {address_type},
                 NOW()
             FROM address_transactions activity
             WHERE activity.address = ANY($1)
@@ -1429,7 +1451,8 @@ impl PostgresWriter {
                 last_seen = EXCLUDED.last_seen,
                 updated_at = NOW()
             "#,
-        )
+            address_type = address_type_sql("activity.address")
+        ))
         .bind(&addresses)
         .execute(&mut **db_tx)
         .await?;
@@ -1728,7 +1751,7 @@ impl PostgresWriter {
         .await?;
 
         // Rebuild summaries from the surviving idempotent movement ledger.
-        sqlx::query(
+        sqlx::query(&format!(
             r#"INSERT INTO addresses (
                    address, balance, total_received, total_sent,
                    tx_count, first_seen, last_seen, address_type, updated_at
@@ -1738,7 +1761,7 @@ impl PostgresWriter {
                       SUM(at.value_out), SUM(at.value_in),
                       COUNT(DISTINCT at.txid),
                       MIN(at.block_time), MAX(at.block_time),
-                      'transparent', NOW()
+                      {address_type}, NOW()
                FROM address_transactions at
                JOIN integrity_reorg_addresses touched ON touched.address = at.address
                GROUP BY at.address
@@ -1750,7 +1773,8 @@ impl PostgresWriter {
                    first_seen = EXCLUDED.first_seen,
                    last_seen = EXCLUDED.last_seen,
                    updated_at = NOW()"#,
-        )
+            address_type = address_type_sql("at.address")
+        ))
         .execute(&mut *db_tx)
         .await?;
         sqlx::query(
@@ -2710,5 +2734,32 @@ mod integrity_write_tests {
         let source = include_str!("postgres.rs");
         assert!(source.contains("DELETE FROM address_transactions WHERE txid = ANY($1)"));
         assert!(source.contains("DELETE FROM addresses summary"));
+    }
+}
+
+#[cfg(test)]
+mod address_type_tests {
+    use super::{address_type_for, address_type_sql};
+
+    #[test]
+    fn bonsai_addresses_are_post_quantum_and_others_transparent() {
+        for address in ["tu1qqqq", "tutest1qqqq", "turegtest1qqqq"] {
+            assert_eq!(address_type_for(address), "post_quantum", "{address}");
+        }
+        for address in ["t1abc", "t3abc", "tmabc", "t2abc", "tex1abc"] {
+            assert_eq!(address_type_for(address), "transparent", "{address}");
+        }
+    }
+
+    #[test]
+    fn sql_case_names_the_same_prefixes() {
+        let sql = address_type_sql("a.address");
+        for prefix in ["tu1", "tutest1", "turegtest1"] {
+            assert!(
+                sql.contains(&format!("a.address LIKE '{prefix}%'")),
+                "{sql}"
+            );
+        }
+        assert!(!sql.contains("{col}"));
     }
 }

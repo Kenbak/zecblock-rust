@@ -163,7 +163,7 @@ CREATE TABLE public.addresses (
     last_seen bigint,
     address_type text,
     updated_at timestamp without time zone DEFAULT now(),
-    CONSTRAINT addresses_address_type_check CHECK ((address_type = ANY (ARRAY['transparent'::text, 'shielded'::text, 'unified'::text])))
+    CONSTRAINT addresses_address_type_check CHECK ((address_type = ANY (ARRAY['transparent'::text, 'shielded'::text, 'unified'::text, 'post_quantum'::text])))
 );
 
 
