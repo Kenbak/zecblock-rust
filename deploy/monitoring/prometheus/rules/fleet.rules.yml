@@ -563,6 +563,57 @@ groups:
           impact: "If something breaks on this server, nobody will be told."
           action: "Check its timer: systemctl status check-ops-health.timer."
 
+  - name: zecblock-api-traffic
+    # From the explorer API's own counters (abuse-guards.js), relayed by
+    # zecblock-host-textfile. Totals only: no IPs, networks or paths.
+    # Normal mainnet traffic on 2026-12-07 was about 1,300 logged requests a
+    # minute; the December 5-6 address-lookup bursts reached 11,000-27,000
+    # outside requests a minute. Thresholds are initial.
+    rules:
+      - alert: ApiTrafficSpike
+        expr: zecblock_api_last_minute_requests > 6000
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          title: "API traffic spike"
+          summary: "The API handled {{ $value | printf \"%.0f\" }} outside requests in the last minute, several times its normal peak."
+          impact: "A scraper or a misbehaving client can slow the API and the website for everyone."
+          action: "Check the API journal for the [traffic] summary line (distinct networks, busiest network's share, service keys) to see whether it is one caller, a service key or many addresses."
+      - alert: ApiRejectingBusy
+        expr: increase(zecblock_api_rejected_total{reason="busy"}[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          title: "API turning requests away"
+          summary: "The API hit its limit of simultaneous requests and answered {{ $value | printf \"%.0f\" }} requests with 'busy' in 5 minutes."
+          impact: "Some visitors and API users are getting errors while the API is overloaded."
+          action: "Look for a traffic spike or a slow database. If traffic is legitimate, raise API_MAX_IN_FLIGHT."
+      - alert: ApiRateLimitingHeavy
+        expr: increase(zecblock_api_rejected_total{reason="rate_limited"}[10m]) > 1000
+        labels: {severity: info}
+        annotations:
+          title: "API rate limits blocking a lot of requests"
+          summary: "The API refused {{ $value | printf \"%.0f\" }} requests over its rate limits in 10 minutes."
+          impact: "The limits are doing their job; a heavy client is being slowed down."
+          action: "Nothing to do unless real users report errors."
+      - alert: ApiTrafficMetricsStale
+        expr: time() - zecblock_api_metrics_updated_seconds > 300
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "API traffic counters not updating"
+          summary: "The API's traffic counters have not been updated for {{ $value | humanizeDuration }}."
+          impact: "Traffic spikes and overload will not be noticed."
+          action: "Check the API is running and that /run/zecblock-api-mainnet/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."
+      - alert: ApiTrafficMetricsRejected
+        expr: zecblock_api_metrics_relay_ok == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "API traffic counters rejected"
+          summary: "The API's traffic counters file did not pass validation and was not published."
+          impact: "Traffic spikes and overload will not be noticed."
+          action: "Compare /run/zecblock-api-mainnet/zecblock_api.prom with the series allowed in zecblock-host-textfile.py."
+
   - name: zecblock-monitoring
     rules:
       - alert: Watchdog
