@@ -10,6 +10,12 @@ exports aggregate gauges/counters. No addresses, peers or packet contents.
   - net.mptcp.enabled.
   - Pending reboot (/run/reboot-required) and running vs newest installed kernel.
   - chrony tracking: offset, stratum, root delay/dispersion, leap status.
+  - API traffic relay: where the explorer API writes its own counters to
+    /run/zecblock-api/zecblock_api.prom (zecblock explorer
+    server/deploy/api-traffic-metrics), copy them to <dir>/zecblock_api.prom
+    after checking that every sample is a known zecblock_api_* series. The API
+    runs sandboxed and cannot write the collector directory itself. The file
+    holds totals only: no IPs, prefixes, paths or keys.
 
 Usage: zecblock-host-textfile.py [--dir /var/lib/prometheus/node-exporter]
 """
@@ -26,6 +32,14 @@ import time
 NFT_TABLE = 'cve_2026_98432'
 DEFAULT_DIR = '/var/lib/prometheus/node-exporter'
 OUTPUT = 'zecblock_host.prom'
+API_SOURCE = '/run/zecblock-api/zecblock_api.prom'
+API_OUTPUT = 'zecblock_api.prom'
+API_MAX_BYTES = 64 * 1024
+API_SAMPLE = re.compile(
+    r'^zecblock_api_[a-z_]+'
+    r'(\{(key_id="[0-9a-f]{8}"|class="[1-5]xx"|reason="(rate_limited|busy)")\})?'
+    r' -?[0-9]+(\.[0-9]+)?(e[+-]?[0-9]+)?$'
+)
 
 
 def escape_label(value):
@@ -225,14 +239,48 @@ def write_atomic(directory, name, text):
         raise
 
 
+def valid_api_metrics(text):
+    """True when every non-comment line is a known zecblock_api_* sample."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    return all(line.startswith('# HELP zecblock_api_') or line.startswith('# TYPE zecblock_api_')
+               or API_SAMPLE.match(line) for line in lines)
+
+
+def relay_api_metrics(m, source, directory):
+    """Copy the API's own counters into the collector directory, or remove a stale copy."""
+    target = os.path.join(directory, API_OUTPUT)
+    try:
+        with open(source, 'rb') as f:
+            raw = f.read(API_MAX_BYTES + 1)
+    except FileNotFoundError:
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+        return
+    except OSError:
+        m.add('zecblock_api_metrics_relay_ok', 0, 'API traffic counters were copied for the collector (1) or rejected (0).')
+        return
+    text = raw.decode('utf-8', errors='replace')
+    ok = len(raw) <= API_MAX_BYTES and valid_api_metrics(text)
+    m.add('zecblock_api_metrics_relay_ok', int(ok), 'API traffic counters were copied for the collector (1) or rejected (0).')
+    if ok:
+        write_atomic(directory, API_OUTPUT, text if text.endswith('\n') else text + '\n')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--dir', default=DEFAULT_DIR)
     ap.add_argument('--stdout', action='store_true', help='print instead of writing the textfile')
+    ap.add_argument('--api-metrics', default=API_SOURCE, help='API traffic counters to relay (absent on hosts without the API)')
     args = ap.parse_args(argv)
     m = Metrics()
     started = time.time()
     collect(m)
+    if not args.stdout:
+        relay_api_metrics(m, args.api_metrics, args.dir)
     m.add('zecblock_host_textfile_duration_seconds', round(time.time() - started, 6), 'Collector run time.')
     m.add('zecblock_host_textfile_last_run_timestamp_seconds', round(time.time(), 3), 'Collector finish time.')
     text = m.render()

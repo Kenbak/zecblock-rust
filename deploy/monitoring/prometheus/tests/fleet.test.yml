@@ -475,3 +475,55 @@ tests:
               summary: "The direct-syd1 node-map crawler has reported no peer connections for an hour."
               impact: "The node map and node counts miss everything this crawler would see, so node totals drop."
               action: "Check that crawler's log for refused or reset connections; after a network upgrade it usually needs the new protocol version."
+
+  - name: API traffic spike warns after 2 minutes; normal traffic does not
+    interval: 1m
+    input_series:
+      - series: 'zecblock_api_last_minute_requests{instance="10.77.0.1:9100",host="primary"}'
+        values: '1500 1600 12000 15000 14000 14000'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ApiTrafficSpike
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ApiTrafficSpike
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary}
+            exp_annotations:
+              title: "API traffic spike"
+              summary: "The API handled 14000 outside requests in the last minute, several times its normal peak."
+              impact: "A scraper or a misbehaving client can slow the API and the website for everyone."
+              action: "Check the API journal for the [traffic] summary line (distinct networks, busiest network's share, service keys) to see whether it is one caller, a service key or many addresses."
+
+  - name: API busy rejections warn; stale counters warn
+    interval: 1m
+    input_series:
+      - series: 'zecblock_api_rejected_total{instance="10.77.0.1:9100",host="primary",reason="busy"}'
+        values: '0 0 0 4 9 9 9 9 9 9 9 9 9 9 9'
+      - series: 'zecblock_api_metrics_updated_seconds{instance="10.77.0.1:9100",host="primary"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ApiRejectingBusy
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ApiRejectingBusy
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary, reason: busy}
+            exp_annotations:
+              title: "API turning requests away"
+              summary: "The API hit its limit of simultaneous requests and answered 9 requests with 'busy' in 5 minutes."
+              impact: "Some visitors and API users are getting errors while the API is overloaded."
+              action: "Look for a traffic spike or a slow database. If traffic is legitimate, raise API_MAX_IN_FLIGHT."
+      - eval_time: 3m
+        alertname: ApiTrafficMetricsStale
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ApiTrafficMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary}
+            exp_annotations:
+              title: "API traffic counters not updating"
+              summary: "The API's traffic counters have not been updated for 12m 0s."
+              impact: "Traffic spikes and overload will not be noticed."
+              action: "Check the API is running and that /run/zecblock-api/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."

@@ -117,6 +117,55 @@ class HostTextfileTests(unittest.TestCase):
             host.write_atomic(d, 'zecblock_host.prom', 'a 1\n')
             self.assertEqual(os.listdir(d), ['zecblock_host.prom'])
 
+    API_SAMPLE_TEXT = (
+        '# HELP zecblock_api_requests_total Outside API requests.\n'
+        '# TYPE zecblock_api_requests_total counter\n'
+        'zecblock_api_requests_total 7\n'
+        'zecblock_api_responses_total{class="2xx"} 5\n'
+        'zecblock_api_rejected_total{reason="busy"} 1\n'
+        'zecblock_api_last_minute_top_network_share 0.833\n'
+        'zecblock_api_last_minute_service_key_requests{key_id="8254c329"} 1\n'
+        'zecblock_api_metrics_updated_seconds 1796636398\n'
+    )
+
+    def test_api_metrics_relayed_when_valid(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, 'src.prom')
+            out = os.path.join(d, 'out')
+            with open(src, 'w') as f:
+                f.write(self.API_SAMPLE_TEXT)
+            m = host.Metrics()
+            host.relay_api_metrics(m, src, out)
+            with open(os.path.join(out, 'zecblock_api.prom')) as f:
+                self.assertEqual(f.read(), self.API_SAMPLE_TEXT)
+            self.assertIn('zecblock_api_metrics_relay_ok 1', m.render())
+
+    def test_api_metrics_rejected_when_unexpected(self):
+        bad = [
+            'node_cpu_seconds_total 5\n',
+            'zecblock_api_requests_total{ip="203.0.113.7"} 1\n',
+            'zecblock_api_requests_total{path="/v1/addresses/t1abc"} 1\n',
+            'zecblock_api_requests_total NaN\n',
+            '',
+        ]
+        for text in bad:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as d:
+                src = os.path.join(d, 'src.prom')
+                with open(src, 'w') as f:
+                    f.write(text)
+                m = host.Metrics()
+                host.relay_api_metrics(m, src, d)
+                self.assertFalse(os.path.exists(os.path.join(d, 'zecblock_api.prom')))
+                self.assertIn('zecblock_api_metrics_relay_ok 0', m.render())
+
+    def test_api_metrics_stale_copy_removed_when_source_gone(self):
+        with tempfile.TemporaryDirectory() as d:
+            host.write_atomic(d, 'zecblock_api.prom', 'zecblock_api_requests_total 1\n')
+            m = host.Metrics()
+            host.relay_api_metrics(m, os.path.join(d, 'missing.prom'), d)
+            self.assertFalse(os.path.exists(os.path.join(d, 'zecblock_api.prom')))
+            self.assertNotIn('zecblock_api_metrics_relay_ok', m.render())
+
 
 FULL_PROBE = {'observers': True, 'receipts': True, 'misses': True, 'coverage_042': True,
               'gossip': True, 'snapshots': True, 'census_version': True}
@@ -296,8 +345,11 @@ class ConsistencyTests(unittest.TestCase):
     EXPORTER_SOURCES = ((ROOT / 'exporters/zecblock-host-textfile.py').read_text()
                         + (ROOT / 'exporters/zecblock-capture-exporter.py').read_text()
                         + (ROOT.parent / 'health-alert-metrics.py').read_text())
-    # Written by the explorer repository's server/deploy/check-ops-health.sh.
-    EXTERNAL_METRICS = {'zecblock_ops_check_ok', 'zecblock_ops_health_last_run_timestamp_seconds'}
+    # Written by the explorer repository's server/deploy/check-ops-health.sh and
+    # (API traffic, relayed by zecblock-host-textfile) server/api/abuse-guards.js.
+    EXTERNAL_METRICS = {'zecblock_ops_check_ok', 'zecblock_ops_health_last_run_timestamp_seconds',
+                        'zecblock_api_last_minute_requests', 'zecblock_api_rejected_total',
+                        'zecblock_api_metrics_updated_seconds'}
 
     def exported(self, name):
         if name in self.EXTERNAL_METRICS or name in self.EXPORTER_SOURCES:
