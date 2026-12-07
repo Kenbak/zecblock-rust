@@ -526,4 +526,4 @@ tests:
               title: "API traffic counters not updating"
               summary: "The API's traffic counters have not been updated for 12m 0s."
               impact: "Traffic spikes and overload will not be noticed."
-              action: "Check the API is running and that /run/zecblock-api/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."
+              action: "Check the API is running and that /run/zecblock-api-mainnet/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."

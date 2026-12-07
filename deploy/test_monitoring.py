@@ -158,6 +158,39 @@ class HostTextfileTests(unittest.TestCase):
                 self.assertFalse(os.path.exists(os.path.join(d, 'zecblock_api.prom')))
                 self.assertIn('zecblock_api_metrics_relay_ok 0', m.render())
 
+    def test_api_metrics_rejects_unsafe_sources(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, 'real.prom')
+            with open(real, 'w') as f:
+                f.write(self.API_SAMPLE_TEXT)
+            link = os.path.join(d, 'link.prom')
+            os.symlink(real, link)
+            fifo = os.path.join(d, 'fifo.prom')
+            os.mkfifo(fifo)
+            writable = os.path.join(d, 'writable.prom')
+            with open(writable, 'w') as f:
+                f.write(self.API_SAMPLE_TEXT)
+            os.chmod(writable, 0o666)
+            for src in (link, fifo, writable):
+                with self.subTest(src=os.path.basename(src)):
+                    out = os.path.join(d, 'out-' + os.path.basename(src))
+                    m = host.Metrics()
+                    host.relay_api_metrics(m, src, out)  # must return promptly, even for a FIFO
+                    self.assertFalse(os.path.exists(os.path.join(out, 'zecblock_api.prom')))
+                    self.assertIn('zecblock_api_metrics_relay_ok 0', m.render())
+
+    def test_api_metrics_allowlist_is_exact(self):
+        self.assertTrue(host.valid_api_metrics(self.API_SAMPLE_TEXT))
+        for line in ('zecblock_api_metrics_relay_ok 1',
+                     'zecblock_api_requests_total{class="2xx"} 1',
+                     'zecblock_api_rejected_total{reason="other"} 1',
+                     'zecblock_api_last_minute_service_key_requests{key_id="XYZ"} 1',
+                     '# HELP zecblock_api_requests_total <script>',
+                     '# HELP zecblock_api_unknown_total Something.',
+                     'zecblock_api_requests_total -1'):
+            with self.subTest(line=line):
+                self.assertFalse(host.valid_api_metrics(line + '\n'))
+
     def test_api_metrics_stale_copy_removed_when_source_gone(self):
         with tempfile.TemporaryDirectory() as d:
             host.write_atomic(d, 'zecblock_api.prom', 'zecblock_api_requests_total 1\n')

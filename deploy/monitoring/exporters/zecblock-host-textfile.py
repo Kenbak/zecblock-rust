@@ -11,11 +11,14 @@ exports aggregate gauges/counters. No addresses, peers or packet contents.
   - Pending reboot (/run/reboot-required) and running vs newest installed kernel.
   - chrony tracking: offset, stratum, root delay/dispersion, leap status.
   - API traffic relay: where the explorer API writes its own counters to
-    /run/zecblock-api/zecblock_api.prom (zecblock explorer
+    /run/zecblock-api-mainnet/zecblock_api.prom (zecblock explorer
     server/deploy/api-traffic-metrics), copy them to <dir>/zecblock_api.prom
-    after checking that every sample is a known zecblock_api_* series. The API
-    runs sandboxed and cannot write the collector directory itself. The file
-    holds totals only: no IPs, prefixes, paths or keys.
+    after checking that every line is an allowlisted zecblock_api_* series.
+    The API runs sandboxed and cannot write the collector directory itself.
+    The source is opened without following symlinks and without blocking, and
+    must be a small regular file owned by the owner of its directory and not
+    writable by others. The file holds totals only: no IPs, prefixes, paths or
+    keys.
 
 Usage: zecblock-host-textfile.py [--dir /var/lib/prometheus/node-exporter]
 """
@@ -24,6 +27,7 @@ import glob
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,14 +36,27 @@ import time
 NFT_TABLE = 'cve_2026_98432'
 DEFAULT_DIR = '/var/lib/prometheus/node-exporter'
 OUTPUT = 'zecblock_host.prom'
-API_SOURCE = '/run/zecblock-api/zecblock_api.prom'
+API_SOURCE = '/run/zecblock-api-mainnet/zecblock_api.prom'
 API_OUTPUT = 'zecblock_api.prom'
 API_MAX_BYTES = 64 * 1024
-API_SAMPLE = re.compile(
-    r'^zecblock_api_[a-z_]+'
-    r'(\{(key_id="[0-9a-f]{8}"|class="[1-5]xx"|reason="(rate_limited|busy)")\})?'
-    r' -?[0-9]+(\.[0-9]+)?(e[+-]?[0-9]+)?$'
-)
+# Exact series the API may publish (explorer server/api/abuse-guards.js), each
+# with the only label it may carry. Anything else rejects the whole file.
+API_SERIES = {
+    'zecblock_api_requests_total': None,
+    'zecblock_api_address_requests_total': None,
+    'zecblock_api_service_key_requests_total': None,
+    'zecblock_api_responses_total': r'class="[1-5]xx"',
+    'zecblock_api_rejected_total': r'reason="(rate_limited|busy)"',
+    'zecblock_api_in_flight': None,
+    'zecblock_api_last_minute_requests': None,
+    'zecblock_api_last_minute_address_requests': None,
+    'zecblock_api_last_minute_distinct_networks': None,
+    'zecblock_api_last_minute_top_network_share': None,
+    'zecblock_api_last_minute_service_key_requests': r'key_id="[0-9a-f]{8}"',
+    'zecblock_api_metrics_updated_seconds': None,
+}
+API_VALUE = r'[0-9]+(\.[0-9]+)?'
+API_COMMENT = re.compile(r'^# (HELP|TYPE) (zecblock_api_[a-z_]+) [A-Za-z0-9 ().,_/-]*$')
 
 
 def escape_label(value):
@@ -239,32 +256,70 @@ def write_atomic(directory, name, text):
         raise
 
 
+def valid_api_line(line):
+    comment = API_COMMENT.match(line)
+    if comment:
+        return comment.group(2) in API_SERIES
+    for name, label in API_SERIES.items():
+        labels = r'\{' + label + r'\}' if label else ''
+        if re.fullmatch(re.escape(name) + labels + ' ' + API_VALUE, line):
+            return True
+    return False
+
+
 def valid_api_metrics(text):
-    """True when every non-comment line is a known zecblock_api_* sample."""
+    """True when every line is an allowlisted zecblock_api_* sample or its HELP/TYPE."""
     lines = [line for line in text.splitlines() if line.strip()]
-    if not lines:
-        return False
-    return all(line.startswith('# HELP zecblock_api_') or line.startswith('# TYPE zecblock_api_')
-               or API_SAMPLE.match(line) for line in lines)
+    return bool(lines) and all(valid_api_line(line) for line in lines)
+
+
+def read_api_source(source):
+    """Read the API's file safely as root, or raise OSError/ValueError.
+
+    No symlinks (O_NOFOLLOW), no blocking on FIFOs or devices (O_NONBLOCK), a
+    regular file owned by its directory's owner, not group/world writable, and
+    at most API_MAX_BYTES.
+    """
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+    try:
+        st = os.fstat(fd)
+        parent = os.stat(os.path.dirname(source) or '.')
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError('not a regular file')
+        if st.st_uid != parent.st_uid or st.st_mode & 0o022:
+            raise ValueError('unexpected owner or permissions')
+        if st.st_size > API_MAX_BYTES:
+            raise ValueError('too large')
+        chunks, size = [], 0
+        while size <= API_MAX_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > API_MAX_BYTES:
+            raise ValueError('too large')
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
 
 
 def relay_api_metrics(m, source, directory):
     """Copy the API's own counters into the collector directory, or remove a stale copy."""
     target = os.path.join(directory, API_OUTPUT)
     try:
-        with open(source, 'rb') as f:
-            raw = f.read(API_MAX_BYTES + 1)
+        raw = read_api_source(source)
     except FileNotFoundError:
         try:
             os.unlink(target)
         except FileNotFoundError:
             pass
         return
-    except OSError:
+    except (OSError, ValueError):
         m.add('zecblock_api_metrics_relay_ok', 0, 'API traffic counters were copied for the collector (1) or rejected (0).')
         return
     text = raw.decode('utf-8', errors='replace')
-    ok = len(raw) <= API_MAX_BYTES and valid_api_metrics(text)
+    ok = valid_api_metrics(text)
     m.add('zecblock_api_metrics_relay_ok', int(ok), 'API traffic counters were copied for the collector (1) or rejected (0).')
     if ok:
         write_atomic(directory, API_OUTPUT, text if text.endswith('\n') else text + '\n')

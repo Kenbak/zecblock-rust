@@ -603,7 +603,7 @@ groups:
           title: "API traffic counters not updating"
           summary: "The API's traffic counters have not been updated for {{ $value | humanizeDuration }}."
           impact: "Traffic spikes and overload will not be noticed."
-          action: "Check the API is running and that /run/zecblock-api/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."
+          action: "Check the API is running and that /run/zecblock-api-mainnet/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."
       - alert: ApiTrafficMetricsRejected
         expr: zecblock_api_metrics_relay_ok == 0
         for: 10m
@@ -612,7 +612,7 @@ groups:
           title: "API traffic counters rejected"
           summary: "The API's traffic counters file did not pass validation and was not published."
           impact: "Traffic spikes and overload will not be noticed."
-          action: "Compare /run/zecblock-api/zecblock_api.prom with the series allowed in zecblock-host-textfile.py."
+          action: "Compare /run/zecblock-api-mainnet/zecblock_api.prom with the series allowed in zecblock-host-textfile.py."
 
   - name: zecblock-monitoring
     rules:
