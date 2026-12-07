@@ -199,6 +199,16 @@ alerts; `CaptureExporterDown` mutes capture/census alerts for that network;
   and `zecblock-host-textfile.service` is enabled with
   `WantedBy=`/`Before=prometheus-node-exporter.service`, so a reboot does not
   replay the pre-reboot marker (the file lives on disk, not in `/run`).
+- API traffic: `ApiTrafficSpike` (> 6,000 outside requests in the last
+  minute for 2 min), `ApiRejectingBusy` (any 503 busy in 5 min),
+  `ApiTrafficMetricsStale`, `ApiTrafficMetricsRejected` (warnings) and
+  `ApiRateLimitingHeavy` (> 1,000 429s in 10 min, info). The explorer API
+  writes its counters to `/run/zecblock-api-mainnet/zecblock_api.prom` (explorer
+  `server/deploy/api-traffic-metrics`); `zecblock-host-textfile` copies them
+  to the collector directory only when every line is an allowlisted
+  `zecblock_api_*` series, and removes the copy when the source is gone. The
+  source is opened as root without following symlinks or blocking, and must be
+  a small regular file owned by its directory's owner.
 - Clock: `ClockOffsetHigh` (|offset| > 10 ms, the observer gate),
   `ClockUnsynchronised`, `ChronyDown`, `KernelClockUnsynchronised`.
 - Zakura: `ZakuraMetricsDown`, `ZakuraTipBehind` (> 3 blocks), `ZakuraTipStalled`
