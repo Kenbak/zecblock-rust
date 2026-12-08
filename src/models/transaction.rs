@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+fn is_zero(n: &u16) -> bool {
+    *n == 0
+}
+
 /// Zcash transaction
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
@@ -17,8 +21,9 @@ pub struct Transaction {
     pub vin_count: u16,
     pub vout_count: u16,
     /// v7 post-quantum (PQ) inputs, also counted in `vin_count`. PQ outputs
-    /// carry `script_type = "pq_bonsai"` in `vout`.
-    #[serde(default)]
+    /// carry `script_type = "pq_bonsai"` in `vout`. Omitted from JSON when
+    /// zero, so pre-NU8 transactions serialize exactly as before.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub pq_input_count: u16,
     pub transparent_value_in: i64,
     pub transparent_value_out: i64,
