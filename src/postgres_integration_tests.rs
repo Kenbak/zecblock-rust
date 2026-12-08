@@ -110,6 +110,7 @@ fn coinbase_tx(txid: &str, height: u32, block_hash: &str, miner: &str, reward: i
         size: 100,
         vin_count: 1,
         vout_count: 1,
+        pq_input_count: 0,
         transparent_value_in: 0,
         transparent_value_out: reward,
         joinsplit_count: 0,
@@ -123,6 +124,7 @@ fn coinbase_tx(txid: &str, height: u32, block_hash: &str, miner: &str, reward: i
         sprout_value_balance: 0,
         orchard_anchor: None,
         ironwood_anchor: None,
+        v7_fee: None,
         fee: None,
         vin: vec![TransparentInput {
             txid: "00".repeat(32),

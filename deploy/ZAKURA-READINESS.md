@@ -58,3 +58,19 @@ exact source commits in the private operational wiki.
 
 NU7 activation fixtures, finalized network/height timing rules, NSM accounting,
 and sustained end-to-end load/recovery certification remain separate work.
+
+## NU8 (ZIP 248 v7, post-quantum transparent)
+
+The pinned Zakura parser uses the ZIP 248 v7 version group ID `0x8787A320`
+and the draft NU8 branch ID `0x42e13092` through `nu8-private`. A node that
+still produces the placeholder group ID `0xFFFFFFF7` needs the older parser.
+Rebuild and redeploy the indexer whenever either identifier changes.
+
+Under NU8 every new transaction carries the NU8 branch ID, including v5 and v6
+ones, so a parser without NU8 stops at the first NU8 block, not only at the first
+v7 transaction.
+
+`health` reports `upgrade_unparseable` when the serving node reports a non-disabled
+upgrade whose branch ID this build does not know, and `live` logs it at startup.
+That catches a missing upgrade before activation. It cannot catch a changed v7
+version group ID under a known branch ID; check that against the release notes.

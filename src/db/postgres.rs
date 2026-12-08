@@ -82,6 +82,28 @@ const _: () = assert!(ADDRESS_LOCK_BUCKETS.is_power_of_two());
 /// Stable bucket for one address: the first four bytes of SHA-256(address),
 /// masked to `ADDRESS_LOCK_BUCKETS`. It is independent of the PostgreSQL and
 /// Rust versions, so every writer binary maps an address to the same bucket.
+/// The `addresses.address_type` for a transparent-protocol address. NU8
+/// post-quantum (Bonsai) addresses (`tu1`, `tutest1`, `turegtest1`) are
+/// stored as `post_quantum`; every other address the indexer writes is a
+/// legacy transparent one. Keep in step with [`ADDRESS_TYPE_SQL_CASE`].
+pub fn address_type_for(address: &str) -> &'static str {
+    if address.starts_with("tu1")
+        || address.starts_with("tutest1")
+        || address.starts_with("turegtest1")
+    {
+        "post_quantum"
+    } else {
+        "transparent"
+    }
+}
+
+/// SQL form of [`address_type_for`], with `{col}` replaced by the address column.
+pub const ADDRESS_TYPE_SQL_CASE: &str = "CASE WHEN {col} LIKE 'tu1%' OR {col} LIKE 'tutest1%' OR {col} LIKE 'turegtest1%' THEN 'post_quantum' ELSE 'transparent' END";
+
+pub fn address_type_sql(col: &str) -> String {
+    ADDRESS_TYPE_SQL_CASE.replace("{col}", col)
+}
+
 pub(crate) fn address_lock_bucket(address: &str) -> i32 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(address.as_bytes());
@@ -612,13 +634,13 @@ impl PostgresWriter {
                     expiry_height, sapling_spend_count, sapling_output_count,
                     sprout_joinsplit_count, has_sprout,
                     orchard_anchor, ironwood_anchor, has_shielded_data,
-                    value_balance_sprout
+                    value_balance_sprout, has_bonsai
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9,
                     $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
                     $20, $21, $22, $23,
                     $24, $25, $26, $27, $28,
-                    $29, $30, $31, $32
+                    $29, $30, $31, $32, $33
                 )
                 ON CONFLICT (txid) DO UPDATE SET
                     block_height = EXCLUDED.block_height,
@@ -641,7 +663,8 @@ impl PostgresWriter {
                     orchard_anchor = EXCLUDED.orchard_anchor,
                     ironwood_anchor = EXCLUDED.ironwood_anchor,
                     has_shielded_data = EXCLUDED.has_shielded_data,
-                    value_balance_sprout = EXCLUDED.value_balance_sprout
+                    value_balance_sprout = EXCLUDED.value_balance_sprout,
+                    has_bonsai = EXCLUDED.has_bonsai
                 "#,
                 )
                 .bind(&tx.txid) // $1
@@ -678,6 +701,7 @@ impl PostgresWriter {
                 .bind(&tx.ironwood_anchor) // $30
                 .bind(has_shielded_data) // $31
                 .bind(tx.sprout_value_balance) // $32
+                .bind(tx.has_bonsai()) // $33
                 .execute(&mut *db_tx)
                 .await?;
 
@@ -981,7 +1005,8 @@ impl PostgresWriter {
         transactions: &[Transaction],
         timestamp: u64,
     ) -> Result<(), sqlx::Error> {
-        const TX_CHUNK_SIZE: usize = 2_000;
+        // 33 binds per row; PostgreSQL allows at most 65,535 per statement.
+        const TX_CHUNK_SIZE: usize = 1_900;
         for (chunk_index, chunk) in transactions.chunks(TX_CHUNK_SIZE).enumerate() {
             let tx_index_offset = chunk_index * TX_CHUNK_SIZE;
             let mut query = QueryBuilder::<Postgres>::new(
@@ -997,7 +1022,7 @@ impl PostgresWriter {
                     expiry_height, sapling_spend_count, sapling_output_count,
                     sprout_joinsplit_count, has_sprout,
                     orchard_anchor, ironwood_anchor, has_shielded_data,
-                    value_balance_sprout
+                    value_balance_sprout, has_bonsai
                 ) "#,
             );
             query.push_values(chunk.iter().enumerate(), |mut row, (index, tx)| {
@@ -1041,7 +1066,8 @@ impl PostgresWriter {
                     .push_bind(&tx.orchard_anchor)
                     .push_bind(&tx.ironwood_anchor)
                     .push_bind(has_shielded_data)
-                    .push_bind(tx.sprout_value_balance);
+                    .push_bind(tx.sprout_value_balance)
+                    .push_bind(tx.has_bonsai());
             });
             query.push(
                 r#"
@@ -1066,7 +1092,8 @@ impl PostgresWriter {
                     orchard_anchor = EXCLUDED.orchard_anchor,
                     ironwood_anchor = EXCLUDED.ironwood_anchor,
                     has_shielded_data = EXCLUDED.has_shielded_data,
-                    value_balance_sprout = EXCLUDED.value_balance_sprout
+                    value_balance_sprout = EXCLUDED.value_balance_sprout,
+                    has_bonsai = EXCLUDED.has_bonsai
                 "#,
             );
             query.build().execute(&mut **db_tx).await?;
@@ -1309,7 +1336,7 @@ impl PostgresWriter {
                     .push_bind(delta.txids.len() as i32)
                     .push_bind(block_time as i64)
                     .push_bind(block_time as i64)
-                    .push_bind("transparent");
+                    .push_bind(address_type_for(address));
             });
             query.push(
                 " ON CONFLICT(address) DO UPDATE SET \
@@ -1401,7 +1428,7 @@ impl PostgresWriter {
 
         self.lock_addresses_for_write(db_tx, &addresses).await?;
 
-        sqlx::query(
+        sqlx::query(&format!(
             r#"
             INSERT INTO addresses (
                 address, balance, total_received, total_sent,
@@ -1415,7 +1442,7 @@ impl PostgresWriter {
                 COUNT(DISTINCT activity.txid),
                 MIN(activity.block_time),
                 MAX(activity.block_time),
-                'transparent',
+                {address_type},
                 NOW()
             FROM address_transactions activity
             WHERE activity.address = ANY($1)
@@ -1429,7 +1456,8 @@ impl PostgresWriter {
                 last_seen = EXCLUDED.last_seen,
                 updated_at = NOW()
             "#,
-        )
+            address_type = address_type_sql("activity.address")
+        ))
         .bind(&addresses)
         .execute(&mut **db_tx)
         .await?;
@@ -1728,7 +1756,7 @@ impl PostgresWriter {
         .await?;
 
         // Rebuild summaries from the surviving idempotent movement ledger.
-        sqlx::query(
+        sqlx::query(&format!(
             r#"INSERT INTO addresses (
                    address, balance, total_received, total_sent,
                    tx_count, first_seen, last_seen, address_type, updated_at
@@ -1738,7 +1766,7 @@ impl PostgresWriter {
                       SUM(at.value_out), SUM(at.value_in),
                       COUNT(DISTINCT at.txid),
                       MIN(at.block_time), MAX(at.block_time),
-                      'transparent', NOW()
+                      {address_type}, NOW()
                FROM address_transactions at
                JOIN integrity_reorg_addresses touched ON touched.address = at.address
                GROUP BY at.address
@@ -1750,7 +1778,8 @@ impl PostgresWriter {
                    first_seen = EXCLUDED.first_seen,
                    last_seen = EXCLUDED.last_seen,
                    updated_at = NOW()"#,
-        )
+            address_type = address_type_sql("at.address")
+        ))
         .execute(&mut *db_tx)
         .await?;
         sqlx::query(
@@ -2559,6 +2588,7 @@ mod integrity_write_tests {
             size: 200,
             vin_count: 1,
             vout_count: outputs.len() as u16,
+            pq_input_count: 0,
             transparent_value_in: 0,
             transparent_value_out: outputs.iter().map(|(value, _)| value).sum(),
             joinsplit_count: 0,
@@ -2572,6 +2602,7 @@ mod integrity_write_tests {
             sprout_value_balance: 0,
             orchard_anchor: None,
             ironwood_anchor: None,
+            v7_fee: None,
             fee: None,
             vin: vec![TransparentInput {
                 txid: "00".repeat(32),
@@ -2709,5 +2740,32 @@ mod integrity_write_tests {
         let source = include_str!("postgres.rs");
         assert!(source.contains("DELETE FROM address_transactions WHERE txid = ANY($1)"));
         assert!(source.contains("DELETE FROM addresses summary"));
+    }
+}
+
+#[cfg(test)]
+mod address_type_tests {
+    use super::{address_type_for, address_type_sql};
+
+    #[test]
+    fn bonsai_addresses_are_post_quantum_and_others_transparent() {
+        for address in ["tu1qqqq", "tutest1qqqq", "turegtest1qqqq"] {
+            assert_eq!(address_type_for(address), "post_quantum", "{address}");
+        }
+        for address in ["t1abc", "t3abc", "tmabc", "t2abc", "tex1abc"] {
+            assert_eq!(address_type_for(address), "transparent", "{address}");
+        }
+    }
+
+    #[test]
+    fn sql_case_names_the_same_prefixes() {
+        let sql = address_type_sql("a.address");
+        for prefix in ["tu1", "tutest1", "turegtest1"] {
+            assert!(
+                sql.contains(&format!("a.address LIKE '{prefix}%'")),
+                "{sql}"
+            );
+        }
+        assert!(!sql.contains("{col}"));
     }
 }

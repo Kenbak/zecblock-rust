@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+fn is_zero(n: &u16) -> bool {
+    *n == 0
+}
+
 /// Zcash transaction
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
@@ -16,6 +20,11 @@ pub struct Transaction {
     // Transparent
     pub vin_count: u16,
     pub vout_count: u16,
+    /// v7 post-quantum (PQ) inputs, also counted in `vin_count`. PQ outputs
+    /// carry `script_type = "pq_bonsai"` in `vout`. Omitted from JSON when
+    /// zero, so pre-NU8 transactions serialize exactly as before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pq_input_count: u16,
     pub transparent_value_in: i64,
     pub transparent_value_out: i64,
 
@@ -39,6 +48,13 @@ pub struct Transaction {
     pub orchard_anchor: Option<String>,
     pub ironwood_anchor: Option<String>,
 
+    /// A v7 (ZIP 248) transaction's fee as its fee bundle states it (the
+    /// negated fee delta). The v7 value pool registry also carries a ZIP 233
+    /// NSM delta, so the fee no longer follows from transparent and shielded
+    /// balances alone. `None` before v7 and for a coinbase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v7_fee: Option<i64>,
+
     // Computed
     pub fee: Option<i64>,
 
@@ -52,6 +68,12 @@ pub struct Transaction {
 impl Transaction {
     pub fn is_coinbase(&self) -> bool {
         self.vin_count == 1 && self.vin.first().map(|v| v.is_coinbase).unwrap_or(false)
+    }
+
+    /// Whether the transaction creates or spends a post-quantum (Bonsai, NU8)
+    /// coin. Stored as `transactions.has_bonsai` (migration 059).
+    pub fn has_bonsai(&self) -> bool {
+        self.pq_input_count > 0 || self.vout.iter().any(|o| o.script_type == "pq_bonsai")
     }
 
     /// Net value leaving every shielded pool (Sprout, Sapling, Orchard,
@@ -70,6 +92,9 @@ impl Transaction {
     pub fn compute_fee(&self) -> Result<Option<i64>, String> {
         if self.is_coinbase() {
             return Ok(None);
+        }
+        if let Some(fee) = self.v7_fee {
+            return Ok((fee >= 0).then_some(fee));
         }
         let fee = self
             .shielded_value_balance()
@@ -115,4 +140,62 @@ pub struct PubkeyExposure {
     pub pubkey_index: u16,
     pub pubkey_hex: String,
     pub derived_p2pkh: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tx(pq_input_count: u16, script_types: &[&str]) -> Transaction {
+        Transaction {
+            txid: "00".repeat(32),
+            block_height: 1,
+            block_hash: "11".repeat(32),
+            version: 7,
+            lock_time: 0,
+            expiry_height: None,
+            size: 100,
+            vin_count: pq_input_count,
+            vout_count: script_types.len() as u16,
+            pq_input_count,
+            transparent_value_in: 0,
+            transparent_value_out: 0,
+            joinsplit_count: 0,
+            sapling_spends: 0,
+            sapling_outputs: 0,
+            orchard_actions: 0,
+            ironwood_actions: 0,
+            sapling_value_balance: 0,
+            orchard_value_balance: 0,
+            ironwood_value_balance: 0,
+            sprout_value_balance: 0,
+            orchard_anchor: None,
+            ironwood_anchor: None,
+            v7_fee: None,
+            fee: None,
+            vin: vec![],
+            vout: script_types
+                .iter()
+                .enumerate()
+                .map(|(n, script_type)| TransparentOutput {
+                    n: n as u32,
+                    value: 1,
+                    address: None,
+                    script_type: script_type.to_string(),
+                    script_pub_key: None,
+                    pubkey_exposures: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn has_bonsai_means_a_pq_input_or_a_bonsai_output() {
+        assert!(!tx(0, &["p2pkh", "p2sh"]).has_bonsai());
+        assert!(tx(1, &["p2pkh"]).has_bonsai(), "spends a Bonsai coin");
+        assert!(
+            tx(0, &["p2pkh", "pq_bonsai"]).has_bonsai(),
+            "creates a Bonsai coin"
+        );
+    }
 }

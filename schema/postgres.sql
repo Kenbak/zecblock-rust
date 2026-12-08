@@ -163,7 +163,7 @@ CREATE TABLE public.addresses (
     last_seen bigint,
     address_type text,
     updated_at timestamp without time zone DEFAULT now(),
-    CONSTRAINT addresses_address_type_check CHECK ((address_type = ANY (ARRAY['transparent'::text, 'shielded'::text, 'unified'::text])))
+    CONSTRAINT addresses_address_type_check CHECK ((address_type = ANY (ARRAY['transparent'::text, 'shielded'::text, 'unified'::text, 'post_quantum'::text])))
 );
 
 
@@ -2352,6 +2352,8 @@ CREATE INDEX idx_transactions_ironwood_accounting ON public.transactions USING b
 
 CREATE INDEX idx_transactions_ironwood_migration_query ON public.transactions USING btree (block_height, txid) INCLUDE (block_time, value_balance_ironwood, value_balance_orchard, ironwood_actions, orchard_actions, orchard_anchor, fee, expiry_height, locktime, is_coinbase) WHERE ((version = 6) AND (has_ironwood = true) AND (value_balance_orchard > 0) AND (value_balance_ironwood < 0) AND (vin_count = 0) AND (vout_count = 0));
 
+CREATE INDEX idx_transactions_ironwood_migration_query_v6plus ON public.transactions USING btree (block_height, txid) INCLUDE (block_time, value_balance_ironwood, value_balance_orchard, ironwood_actions, orchard_actions, orchard_anchor, fee, expiry_height, locktime, is_coinbase) WHERE ((version >= 6) AND (has_ironwood = true) AND (value_balance_orchard > 0) AND (value_balance_ironwood < 0) AND (vin_count = 0) AND (vout_count = 0));
+
 
 --
 -- Name: idx_transactions_shielded_height_all; Type: INDEX; Schema: public; Owner: postgres
@@ -2377,6 +2379,10 @@ CREATE INDEX idx_tx_inputs_prev_tx ON public.transaction_inputs USING btree (pre
 --
 -- Name: idx_tx_outputs_address; Type: INDEX; Schema: public; Owner: zcash_user
 --
+
+CREATE INDEX idx_transaction_outputs_bonsai_history ON public.transaction_outputs USING btree (txid) INCLUDE (value, spent_txid) WHERE (script_type = 'pq_bonsai'::text);
+
+CREATE INDEX idx_transaction_outputs_bonsai_unspent ON public.transaction_outputs USING btree (address) INCLUDE (value) WHERE ((script_type = 'pq_bonsai'::text) AND (spent = false));
 
 CREATE INDEX idx_tx_outputs_address ON public.transaction_outputs USING btree (address) WHERE (address IS NOT NULL);
 

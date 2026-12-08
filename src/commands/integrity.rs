@@ -763,6 +763,7 @@ pub(crate) async fn repair(
     .await
     .map_err(|error| format!("rebuilt address scan failed: {error}"))?;
 
+    let address_type = crate::db::postgres::address_type_sql("address");
     // Under the lock, only rows above the settled height and the rebuilt rows
     // are read; a full history read of a busy address (1.4 million rows on
     // testnet) held the live writer for seconds.
@@ -770,7 +771,7 @@ pub(crate) async fn repair(
         r#"
         INSERT INTO addresses
           (address,balance,total_received,total_sent,tx_count,first_seen,last_seen,address_type,updated_at)
-        SELECT address,balance,received,sent,tx_count,first_seen,last_seen,'transparent',NOW()
+        SELECT address,balance,received,sent,tx_count,first_seen,last_seen,{address_type},NOW()
         FROM ({EXPECTED_SUMMARIES}) expected
         WHERE tx_count > 0
         ON CONFLICT(address) DO UPDATE SET

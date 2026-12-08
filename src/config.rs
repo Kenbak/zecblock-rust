@@ -101,6 +101,10 @@ pub const MAX_RPC_CONCURRENCY: usize = 16;
 pub enum Network {
     Mainnet,
     Testnet,
+    /// A Regtest chain, such as a private NU8 post-quantum test network.
+    /// Legacy transparent addresses use Testnet prefixes (`tm`, `t2`); PQ
+    /// addresses use the `turegtest` prefix.
+    Regtest,
 }
 
 impl Default for Config {
@@ -159,6 +163,7 @@ impl Config {
         if let Ok(net) = env::var("NETWORK") {
             config.network = match net.to_lowercase().as_str() {
                 "testnet" => Network::Testnet,
+                "regtest" => Network::Regtest,
                 _ => Network::Mainnet,
             };
         } else if config
@@ -248,6 +253,7 @@ impl Config {
         match self.network {
             Network::Mainnet => "mainnet",
             Network::Testnet => "testnet",
+            Network::Regtest => "regtest",
         }
     }
 }

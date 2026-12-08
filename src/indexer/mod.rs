@@ -75,7 +75,9 @@ fn checkpoint_progress_height(
 /// Main indexer orchestrator
 pub struct Indexer {
     config: Config,
-    zebra: Arc<ZebraState>,
+    /// Local node state for RocksDB backfill. `None` when blocks come only from
+    /// RPC and no state directory exists, as for a remote private network.
+    zebra: Option<Arc<ZebraState>>,
     postgres: PostgresWriter,
     block_spool: BlockSpool,
 }
@@ -90,7 +92,13 @@ impl Indexer {
     ];
     /// Create new indexer
     pub async fn new(config: Config) -> Result<Self, String> {
-        let zebra = Arc::new(ZebraState::open(&config)?);
+        let rpc_only = config.block_source == crate::config::BlockSourceKind::Rpc
+            && !config.zebra_state_path.exists();
+        let zebra = if rpc_only {
+            None
+        } else {
+            Some(Arc::new(ZebraState::open(&config)?))
+        };
         let postgres = PostgresWriter::connect(&config.database_url)
             .await
             .map_err(|e| format!("PostgreSQL error: {}", e))?;
@@ -378,7 +386,7 @@ impl Indexer {
         let source = Arc::new(BlockSource::open_kind(
             &self.config,
             self.config.block_source,
-            Some(Arc::clone(&self.zebra)),
+            self.zebra.clone(),
         )?);
         let tip = source.tip().await?;
 

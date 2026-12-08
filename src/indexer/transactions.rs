@@ -17,7 +17,8 @@ impl TransactionParser {
     fn addr_prefixes(network: Network) -> ([u8; 2], [u8; 2]) {
         match network {
             Network::Mainnet => ([0x1C, 0xB8], [0x1C, 0xBD]), // t1, t3
-            Network::Testnet => ([0x1D, 0x25], [0x1C, 0xBA]), // tm, t2
+            // Regtest uses the Testnet base58 prefixes.
+            Network::Testnet | Network::Regtest => ([0x1D, 0x25], [0x1C, 0xBA]), // tm, t2
         }
     }
 
@@ -59,6 +60,7 @@ impl TransactionParser {
             V4 { expiry_height, .. } => (4, Some(expiry_height.0)),
             V5 { expiry_height, .. } => (5, Some(expiry_height.0)),
             V6 { expiry_height, .. } => (6, Some(expiry_height.0)),
+            V7 { expiry_height, .. } => (7, Some(expiry_height.0)),
         };
 
         // Get transparent inputs/outputs
@@ -69,6 +71,24 @@ impl TransactionParser {
         let mut vin: Vec<TransparentInput> = Vec::new();
         let transparent_value_in: i64 = 0;
         let mut is_coinbase = false;
+
+        // A v7 (ZIP 248) coinbase has a coinbase bundle and no coinbase input.
+        // Keep one synthetic coinbase input so the rest of the pipeline, which
+        // identifies a coinbase by its single coinbase input, sees it as before.
+        // Its `coinbase_data` is the miner's free-form data, which the legacy
+        // coinbase input's script carried; keep it as that input's script so
+        // miner tags, pool names and mining-software detection keep working.
+        if let Some(coinbase) = tx.v7_coinbase() {
+            is_coinbase = true;
+            vin.push(TransparentInput {
+                txid: "0".repeat(64),
+                vout: 0xFFFFFFFF,
+                address: None,
+                value: None,
+                is_coinbase: true,
+                script_sig: Some(hex::encode(coinbase.coinbase_data())),
+            });
+        }
 
         for input in inputs.iter() {
             use zakura_chain::transparent::Input;
@@ -101,6 +121,24 @@ impl TransactionParser {
             }
         }
 
+        // Post-quantum (PQ) inputs of a v7 transparent bundle. They spend PQ
+        // coins from the same outpoint space as legacy coins, so they resolve
+        // through the same prevout lookup.
+        let mut pq_input_count: u16 = 0;
+        for input in tx.pq_inputs() {
+            pq_input_count = pq_input_count
+                .checked_add(1)
+                .ok_or_else(|| format!("too many PQ inputs in {}", txid))?;
+            vin.push(TransparentInput {
+                txid: input.outpoint.hash.to_string(),
+                vout: input.outpoint.index,
+                address: None,
+                value: None,
+                is_coinbase: false,
+                script_sig: Some(hex::encode(input.unlock_script.as_raw_bytes())),
+            });
+        }
+
         // Parse transparent outputs
         let mut vout: Vec<TransparentOutput> = Vec::new();
         let mut transparent_value_out: i64 = 0;
@@ -122,6 +160,31 @@ impl TransactionParser {
                 script_type,
                 script_pub_key: Some(hex::encode(output.lock_script.as_raw_bytes())),
                 pubkey_exposures,
+            });
+        }
+
+        // PQ outputs of a v7 transparent bundle. PQ output `j` has the output
+        // index `legacy output count + j` (draft PQ transparent ZIP).
+        let legacy_outputs = u32::try_from(outputs.len())
+            .map_err(|_| format!("too many transparent outputs in {}", txid))?;
+        for (j, output) in tx.pq_outputs().iter().enumerate() {
+            let n = u32::try_from(j)
+                .ok()
+                .and_then(|j| legacy_outputs.checked_add(j))
+                .ok_or_else(|| format!("PQ output index overflow in {}", txid))?;
+            let value_zat = i64::from(output.value);
+            transparent_value_out = transparent_value_out
+                .checked_add(value_zat)
+                .ok_or_else(|| format!("Overflow in transparent_value_out at PQ output {}", n))?;
+            let (address, script_type, script_pub_key) =
+                Self::pq_lock_fields(&output.lock, network);
+            vout.push(TransparentOutput {
+                n,
+                value: value_zat,
+                address: Some(address),
+                script_type,
+                script_pub_key: Some(script_pub_key),
+                pubkey_exposures: Vec::new(),
             });
         }
 
@@ -161,9 +224,14 @@ impl TransactionParser {
                     .unwrap_or(0);
                 (spends as u16, outputs as u16, actions as u16)
             }
-            // NU6.3 v6: Zakura exposes Orchard bundle fields directly.
-            // Ironwood is counted separately below.
+            // NU6.3 v6 and NU8 v7: Zakura exposes Orchard bundle fields
+            // directly. Ironwood is counted separately below.
             V6 {
+                sapling_shielded_data,
+                orchard_shielded_data,
+                ..
+            }
+            | V7 {
                 sapling_shielded_data,
                 orchard_shielded_data,
                 ..
@@ -182,16 +250,10 @@ impl TransactionParser {
 
         // NU6.3 Ironwood actions (v6 only). Zakura shares the Orchard
         // bundle representation; the pools remain separate in our model.
-        let ironwood_actions: u16 = match &tx {
-            V6 {
-                ironwood_shielded_data,
-                ..
-            } => ironwood_shielded_data
-                .as_ref()
-                .map(|d| d.actions.len())
-                .unwrap_or(0) as u16,
-            _ => 0,
-        };
+        let ironwood_actions: u16 = tx
+            .ironwood_shielded_data()
+            .map(|d| d.actions.len())
+            .unwrap_or(0) as u16;
 
         // Get value balances
         let sapling_value_balance: i64 = match &tx {
@@ -212,6 +274,10 @@ impl TransactionParser {
             V6 {
                 sapling_shielded_data,
                 ..
+            }
+            | V7 {
+                sapling_shielded_data,
+                ..
             } => sapling_shielded_data
                 .as_ref()
                 .map(|d| i64::from(d.value_balance))
@@ -230,6 +296,10 @@ impl TransactionParser {
             V6 {
                 orchard_shielded_data,
                 ..
+            }
+            | V7 {
+                orchard_shielded_data,
+                ..
             } => orchard_shielded_data
                 .as_ref()
                 .map(|d| i64::from(d.value_balance))
@@ -239,16 +309,10 @@ impl TransactionParser {
 
         // NU6.3 Ironwood value balance (v6 only). Negative = into Ironwood,
         // positive = out of Ironwood — same sign convention as Orchard.
-        let ironwood_value_balance: i64 = match &tx {
-            V6 {
-                ironwood_shielded_data,
-                ..
-            } => ironwood_shielded_data
-                .as_ref()
-                .map(|d| i64::from(d.value_balance))
-                .unwrap_or(0),
-            _ => 0,
-        };
+        let ironwood_value_balance: i64 = tx
+            .ironwood_shielded_data()
+            .map(|d| i64::from(d.value_balance))
+            .unwrap_or(0);
 
         // Per-transaction anchor roots (hex-encoded Orchard note commitment tree roots).
         // ZIP-318 compliance requires the Orchard anchor to reference a boundary-aligned
@@ -263,21 +327,19 @@ impl TransactionParser {
             V6 {
                 orchard_shielded_data,
                 ..
+            }
+            | V7 {
+                orchard_shielded_data,
+                ..
             } => orchard_shielded_data
                 .as_ref()
                 .map(|d| hex::encode(<[u8; 32]>::from(d.shared_anchor))),
             _ => None,
         };
 
-        let ironwood_anchor: Option<String> = match &tx {
-            V6 {
-                ironwood_shielded_data,
-                ..
-            } => ironwood_shielded_data
-                .as_ref()
-                .map(|d| hex::encode(<[u8; 32]>::from(d.shared_anchor))),
-            _ => None,
-        };
+        let ironwood_anchor: Option<String> = tx
+            .ironwood_shielded_data()
+            .map(|d| hex::encode(<[u8; 32]>::from(d.shared_anchor)));
         // Calculate fee (for non-coinbase)
         let fee = if is_coinbase {
             None
@@ -285,6 +347,15 @@ impl TransactionParser {
             // Fee = transparent_in + shielded_in - transparent_out - shielded_out
             // For now, we'd need UTXO values for transparent_in
             None
+        };
+
+        let v7_fee = if is_coinbase {
+            None
+        } else {
+            tx.v7_fields()
+                .map(|fields| i64::from(fields.value_deltas.fee).checked_neg())
+                .map(|fee| fee.ok_or_else(|| format!("v7 fee overflow for {}", txid)))
+                .transpose()?
         };
 
         Ok(Transaction {
@@ -297,6 +368,7 @@ impl TransactionParser {
             size: size as u32,
             vin_count: vin.len() as u16,
             vout_count: vout.len() as u16,
+            pq_input_count,
             transparent_value_in,
             transparent_value_out,
             joinsplit_count,
@@ -310,6 +382,7 @@ impl TransactionParser {
             sprout_value_balance,
             orchard_anchor,
             ironwood_anchor,
+            v7_fee,
             fee,
             vin,
             vout,
@@ -326,6 +399,34 @@ impl TransactionParser {
             .output_values_to_sprout()
             .try_fold(0i64, |total, value| total.checked_add(i64::from(*value)))?;
         leaving.checked_sub(entering)
+    }
+
+    /// Address, script type and stored lock bytes of a PQ output.
+    ///
+    /// The address is the lock's canonical PQ address: a ZIP 316 Revision 2
+    /// Unified Address (`tu`, `tutest`) whose only item is the PQ receiver.
+    /// The stored "script" is the lock's lookup key, `format | scheme |
+    /// commitment` (34 bytes), since a PQ output carries no script.
+    pub(crate) fn pq_lock_fields(
+        lock: &zakura_chain::transparent::PqLock,
+        network: Network,
+    ) -> (String, String, String) {
+        use zakura_chain::parameters::NetworkKind;
+        use zakura_chain::transparent::{PqAddress, PqParameters};
+
+        let kind = match network {
+            Network::Mainnet => NetworkKind::Mainnet,
+            Network::Testnet => NetworkKind::Testnet,
+            Network::Regtest => NetworkKind::Regtest,
+        };
+        let script_type = match lock.parameters {
+            PqParameters::Bonsai => "pq_bonsai",
+        };
+        (
+            PqAddress::new(kind, *lock).to_string(),
+            script_type.to_string(),
+            hex::encode(lock.lookup_key()),
+        )
     }
 
     /// Parse output script to get address and type
@@ -730,5 +831,131 @@ mod tests {
         // RIPEMD160(above) = b472a266d0bd89c13706a4132ccfb16f7c3b9fcb
         let expected = hex::decode("b472a266d0bd89c13706a4132ccfb16f7c3b9fcb").unwrap();
         assert_eq!(result.to_vec(), expected);
+    }
+
+    // ZIP 248 v7 vectors with post-quantum (PQ) transparent entries, copied
+    // from Zakura's `transaction/v7/tests/pq.rs` at the pinned rev (Common's
+    // vectors, NU8 draft branch ID 0x42e13092).
+
+    /// Two PQ inputs and two PQ outputs, no legacy entries.
+    const V7_PQ_ONLY: &str = concat!(
+        "0700008020a387879230e14264000000020000f40100000000000005000cfeffffffffffff010000",
+        "ac000002020202020202020202020202020202020202020202020202020202020202020205000000",
+        "feffffff030303030303030303030303030303030303030303030303030303030303030301000000",
+        "00000000029001000000000000000111111111111111111111111111111111111111111111111111",
+        "11111111111111580200000000000000012222222222222222222222222222222222222222222222",
+        "222222222222222222b6c62d000100000d01000502aabb01510100020151",
+    );
+
+    /// One legacy input funding two PQ outputs, no legacy outputs.
+    const V7_PQ_OUTPUTS: &str = concat!(
+        "0700008020a387879230e14264000000020000640000000000000005009cffffffffffffff010000",
+        "8401010101010101010101010101010101010101010101010101010101010101010100000000ffff",
+        "ffff0000029001000000000000000155555555555555555555555555555555555555555555555555",
+        "55555555555555f40100000000000000016666666666666666666666666666666666666666666666",
+        "666666666666666666b6c62d000100000401000151",
+    );
+
+    fn parse_vector(hex_tx: &str, network: Network) -> Transaction {
+        let raw = hex::decode(hex_tx).unwrap();
+        TransactionParser::parse(&raw, 2, &"00".repeat(32), network).unwrap()
+    }
+
+    #[test]
+    fn v7_pq_only_transaction_lists_pq_inputs_and_outputs() {
+        let tx = parse_vector(V7_PQ_ONLY, Network::Regtest);
+        // Display (reversed) order of Common's internal-order txid d765acc7…093d.
+        assert_eq!(
+            tx.txid,
+            "3d099639dff620b38b55155546126165ad7436a0b1abe28655c27604c7ac65d7"
+        );
+        assert_eq!(tx.version, 7);
+        assert!(!tx.is_coinbase());
+        // The fee bundle's delta is -500: the stated fee, not one derived from
+        // balances, since v7 also carries a ZIP 233 NSM delta.
+        assert_eq!(tx.v7_fee, Some(500));
+
+        assert_eq!(tx.vin.len(), 2);
+        assert_eq!(tx.vin_count, 2);
+        assert_eq!(tx.vin[0].txid, "02".repeat(32));
+        assert_eq!(tx.vin[0].vout, 5);
+        assert_eq!(tx.vin[1].txid, "03".repeat(32));
+        assert_eq!(tx.vin[1].vout, 1);
+        assert!(tx
+            .vin
+            .iter()
+            .all(|input| !input.is_coinbase && input.script_sig.is_some()));
+        // Both inputs are PQ inputs; stored as transactions.has_bonsai.
+        assert_eq!(tx.pq_input_count, 2);
+        assert!(tx.has_bonsai());
+
+        // No legacy outputs, so PQ output j has index j.
+        assert_eq!(tx.vout.iter().map(|o| o.n).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(
+            tx.vout.iter().map(|o| o.value).collect::<Vec<_>>(),
+            vec![400, 600]
+        );
+        assert_eq!(tx.transparent_value_out, 1000);
+        for (output, byte) in tx.vout.iter().zip(["11", "22"]) {
+            assert_eq!(output.script_type, "pq_bonsai");
+            assert_eq!(
+                output.script_pub_key.as_deref(),
+                Some(format!("0001{}", byte.repeat(32)).as_str())
+            );
+            let address = output.address.as_deref().unwrap();
+            assert!(address.starts_with("turegtest1"), "{address}");
+            assert!(output.pubkey_exposures.is_empty());
+        }
+    }
+
+    #[test]
+    fn v7_pq_outputs_follow_legacy_outputs_and_use_the_network_prefix() {
+        let tx = parse_vector(V7_PQ_OUTPUTS, Network::Testnet);
+        // Display (reversed) order of Common's internal-order txid 4feb6f42…449e.
+        assert_eq!(
+            tx.txid,
+            "9e44c12f29218d1fee4c0743f4095e6a11d1bd0331a8eee31820ceb6426feb4f"
+        );
+        assert_eq!(tx.version, 7);
+        assert_eq!(tx.v7_fee, Some(100));
+        assert_eq!(tx.vin.len(), 1);
+        assert_eq!(tx.vin[0].txid, "01".repeat(32));
+        assert_eq!(tx.vin[0].vout, 0);
+        assert_eq!(tx.vout.iter().map(|o| o.n).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(
+            tx.vout.iter().map(|o| o.value).collect::<Vec<_>>(),
+            vec![400, 500]
+        );
+        assert!(tx.vout.iter().all(|o| o.script_type == "pq_bonsai"));
+        assert!(tx
+            .vout
+            .iter()
+            .all(|o| o.address.as_deref().unwrap().starts_with("tutest1")));
+        // A legacy input only: Bonsai through its PQ outputs.
+        assert_eq!(tx.pq_input_count, 0);
+        assert!(tx.has_bonsai());
+
+        let mainnet = parse_vector(V7_PQ_OUTPUTS, Network::Mainnet);
+        assert!(mainnet
+            .vout
+            .iter()
+            .all(|o| o.address.as_deref().unwrap().starts_with("tu1")));
+    }
+
+    #[test]
+    fn pq_addresses_round_trip_to_the_lock() {
+        use zakura_chain::parameters::NetworkKind;
+        use zakura_chain::transparent::{PqAddress, PqLock, PqParameters};
+
+        let lock = PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [0x28; 32],
+        };
+        let (address, script_type, key) =
+            TransactionParser::pq_lock_fields(&lock, Network::Testnet);
+        assert_eq!(script_type, "pq_bonsai");
+        assert_eq!(key, format!("0001{}", "28".repeat(32)));
+        let parsed = PqAddress::parse(&address, NetworkKind::Testnet).unwrap();
+        assert_eq!(parsed.lock(), Some(lock));
     }
 }
