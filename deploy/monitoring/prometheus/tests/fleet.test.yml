@@ -474,7 +474,7 @@ tests:
               title: "Node map crawler finds no peers"
               summary: "The direct-syd1 node-map crawler has reported no peer connections for an hour."
               impact: "The node map and node counts miss everything this crawler would see, so node totals drop."
-              action: "Check that crawler's log for refused or reset connections; after a network upgrade it usually needs the new protocol version."
+              action: "Check that crawler's log and memory. Near its memory cap or holding tens of thousands of known addresses, restart it (2026-12-08). Refused or reset connections right after a network upgrade mean it needs the new protocol version."
 
   - name: API traffic spike warns after 2 minutes; normal traffic does not
     interval: 1m
