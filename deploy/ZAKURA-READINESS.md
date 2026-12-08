@@ -61,12 +61,10 @@ and sustained end-to-end load/recovery certification remain separate work.
 
 ## NU8 (ZIP 248 v7, post-quantum transparent)
 
-The parser pins Zakura `main` with the `nu8-private` feature, which carries the
-draft NU8 branch ID `0x42e13092`. Its v7 version group ID is still the draft
-placeholder `0xFFFFFFF7`; the final value is proposed as `0x8787A320`
-(zcash/zips#1519). Re-pin to a Zakura release that has the final NU8 constants
-before any public NU8 height, then rebuild and redeploy the indexer: a node
-upgrade alone does not update this parser.
+The pinned Zakura parser uses the ZIP 248 v7 version group ID `0x8787A320`
+and the draft NU8 branch ID `0x42e13092` through `nu8-private`. A node that
+still produces the placeholder group ID `0xFFFFFFF7` needs the older parser.
+Rebuild and redeploy the indexer whenever either identifier changes.
 
 Under NU8 every new transaction carries the NU8 branch ID, including v5 and v6
 ones, so a parser without NU8 stops at the first NU8 block, not only at the first
