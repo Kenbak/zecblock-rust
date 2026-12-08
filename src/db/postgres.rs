@@ -634,13 +634,13 @@ impl PostgresWriter {
                     expiry_height, sapling_spend_count, sapling_output_count,
                     sprout_joinsplit_count, has_sprout,
                     orchard_anchor, ironwood_anchor, has_shielded_data,
-                    value_balance_sprout
+                    value_balance_sprout, has_bonsai
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9,
                     $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
                     $20, $21, $22, $23,
                     $24, $25, $26, $27, $28,
-                    $29, $30, $31, $32
+                    $29, $30, $31, $32, $33
                 )
                 ON CONFLICT (txid) DO UPDATE SET
                     block_height = EXCLUDED.block_height,
@@ -663,7 +663,8 @@ impl PostgresWriter {
                     orchard_anchor = EXCLUDED.orchard_anchor,
                     ironwood_anchor = EXCLUDED.ironwood_anchor,
                     has_shielded_data = EXCLUDED.has_shielded_data,
-                    value_balance_sprout = EXCLUDED.value_balance_sprout
+                    value_balance_sprout = EXCLUDED.value_balance_sprout,
+                    has_bonsai = EXCLUDED.has_bonsai
                 "#,
                 )
                 .bind(&tx.txid) // $1
@@ -700,6 +701,7 @@ impl PostgresWriter {
                 .bind(&tx.ironwood_anchor) // $30
                 .bind(has_shielded_data) // $31
                 .bind(tx.sprout_value_balance) // $32
+                .bind(tx.has_bonsai()) // $33
                 .execute(&mut *db_tx)
                 .await?;
 
@@ -1003,7 +1005,8 @@ impl PostgresWriter {
         transactions: &[Transaction],
         timestamp: u64,
     ) -> Result<(), sqlx::Error> {
-        const TX_CHUNK_SIZE: usize = 2_000;
+        // 33 binds per row; PostgreSQL allows at most 65,535 per statement.
+        const TX_CHUNK_SIZE: usize = 1_900;
         for (chunk_index, chunk) in transactions.chunks(TX_CHUNK_SIZE).enumerate() {
             let tx_index_offset = chunk_index * TX_CHUNK_SIZE;
             let mut query = QueryBuilder::<Postgres>::new(
@@ -1019,7 +1022,7 @@ impl PostgresWriter {
                     expiry_height, sapling_spend_count, sapling_output_count,
                     sprout_joinsplit_count, has_sprout,
                     orchard_anchor, ironwood_anchor, has_shielded_data,
-                    value_balance_sprout
+                    value_balance_sprout, has_bonsai
                 ) "#,
             );
             query.push_values(chunk.iter().enumerate(), |mut row, (index, tx)| {
@@ -1063,7 +1066,8 @@ impl PostgresWriter {
                     .push_bind(&tx.orchard_anchor)
                     .push_bind(&tx.ironwood_anchor)
                     .push_bind(has_shielded_data)
-                    .push_bind(tx.sprout_value_balance);
+                    .push_bind(tx.sprout_value_balance)
+                    .push_bind(tx.has_bonsai());
             });
             query.push(
                 r#"
@@ -1088,7 +1092,8 @@ impl PostgresWriter {
                     orchard_anchor = EXCLUDED.orchard_anchor,
                     ironwood_anchor = EXCLUDED.ironwood_anchor,
                     has_shielded_data = EXCLUDED.has_shielded_data,
-                    value_balance_sprout = EXCLUDED.value_balance_sprout
+                    value_balance_sprout = EXCLUDED.value_balance_sprout,
+                    has_bonsai = EXCLUDED.has_bonsai
                 "#,
             );
             query.build().execute(&mut **db_tx).await?;
@@ -2583,6 +2588,7 @@ mod integrity_write_tests {
             size: 200,
             vin_count: 1,
             vout_count: outputs.len() as u16,
+            pq_input_count: 0,
             transparent_value_in: 0,
             transparent_value_out: outputs.iter().map(|(value, _)| value).sum(),
             joinsplit_count: 0,

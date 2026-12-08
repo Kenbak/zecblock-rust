@@ -907,6 +907,7 @@ mod tests {
             size: 2000,
             vin_count: vin.len() as u16,
             vout_count: u16::from(transparent_out > 0),
+            pq_input_count: 0,
             transparent_value_in: transparent_in,
             transparent_value_out: transparent_out,
             joinsplit_count: 1,

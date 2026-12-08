@@ -124,7 +124,11 @@ impl TransactionParser {
         // Post-quantum (PQ) inputs of a v7 transparent bundle. They spend PQ
         // coins from the same outpoint space as legacy coins, so they resolve
         // through the same prevout lookup.
+        let mut pq_input_count: u16 = 0;
         for input in tx.pq_inputs() {
+            pq_input_count = pq_input_count
+                .checked_add(1)
+                .ok_or_else(|| format!("too many PQ inputs in {}", txid))?;
             vin.push(TransparentInput {
                 txid: input.outpoint.hash.to_string(),
                 vout: input.outpoint.index,
@@ -364,6 +368,7 @@ impl TransactionParser {
             size: size as u32,
             vin_count: vin.len() as u16,
             vout_count: vout.len() as u16,
+            pq_input_count,
             transparent_value_in,
             transparent_value_out,
             joinsplit_count,
@@ -880,6 +885,9 @@ mod tests {
             .vin
             .iter()
             .all(|input| !input.is_coinbase && input.script_sig.is_some()));
+        // Both inputs are PQ inputs; stored as transactions.has_bonsai.
+        assert_eq!(tx.pq_input_count, 2);
+        assert!(tx.has_bonsai());
 
         // No legacy outputs, so PQ output j has index j.
         assert_eq!(tx.vout.iter().map(|o| o.n).collect::<Vec<_>>(), vec![0, 1]);
@@ -923,6 +931,9 @@ mod tests {
             .vout
             .iter()
             .all(|o| o.address.as_deref().unwrap().starts_with("tutest1")));
+        // A legacy input only: Bonsai through its PQ outputs.
+        assert_eq!(tx.pq_input_count, 0);
+        assert!(tx.has_bonsai());
 
         let mainnet = parse_vector(V7_PQ_OUTPUTS, Network::Mainnet);
         assert!(mainnet
