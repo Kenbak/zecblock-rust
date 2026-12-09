@@ -388,6 +388,7 @@ class ConsistencyTests(unittest.TestCase):
     DASHBOARD = json.loads((ROOT / 'grafana/dashboards/zecblock-fleet.json').read_text())
     EXPORTER_SOURCES = ((ROOT / 'exporters/zecblock-host-textfile.py').read_text()
                         + (ROOT / 'exporters/zecblock-capture-exporter.py').read_text()
+                        + (ROOT / 'exporters/zecblock-pg-exporter.py').read_text()
                         + (ROOT.parent / 'health-alert-metrics.py').read_text())
     # Written by the explorer repository's server/deploy/check-ops-health.sh and
     # (API traffic, relayed by zecblock-host-textfile) server/api/abuse-guards.js.

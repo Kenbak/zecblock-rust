@@ -9,8 +9,7 @@
 groups:
   - name: zecblock-recording
     rules:
-      # UNVERIFIED Zakura metric names (Zebra-derived). Fix here only if the
-      # production build names them differently; alerts and dashboard use these.
+      # Zakura metric names, verified on 1.9.1 (2026-12-09). Alerts and dashboards use these.
       - record: zecblock:zakura_tip_height
         expr: >
           max by (host, network) (state_full_verifier_committed_block_height)

@@ -146,8 +146,8 @@ Each step has a check; stop on failure.
    for testnet only where that database lives. Accept:
    `zecblock_capture_exporter_up{network="mainnet"} 1` and one series per
    `block_capture_observers` row. Writer, API and replication must be unchanged.
-7. **Zakura metrics** (unverified, owner approval: it restarts a node): confirm
-   the production Zakura build serves Prometheus metrics, set `[metrics]
+7. **Zakura metrics** (live on all six nodes since 2026-12-09; owner approval:
+   it restarts a node). Zakura 1.9.1 serves Prometheus metrics by default. Set `[metrics]
    endpoint_addr = "10.77.0.N:9999"` (never `0.0.0.0`), restart that node in a
    maintenance window (standby first, primary last), allow
    `ufw allow in on wg0 from 10.77.0.10 to 10.77.0.N port 9999 proto tcp`. Check
@@ -270,6 +270,15 @@ opened.
   `PostgresLongQuery`, `PostgresIdleInTransaction`, `PostgresMetricsFailing`.
   Thresholds marked "initial" need tuning after a week of data.
 - **Dashboard:** Grafana "Database" (`zecblock-database`).
+
+## Zcash node metrics
+
+Each Zakura node serves its own metrics on `<wg-ip>:9999`, scraped by job
+`zakura`. Grafana "Zcash nodes" (`zecblock-nodes`) shows, per node: up/down,
+blocks behind the best node on its network, peers, height, version, mempool
+size and chain-data disk use. Enabling it on a node restarts that node; on the
+primary, `lightwalletd` must be started again afterwards (its unit `Requires=`
+zakurad).
 
 ## Not covered yet
 
