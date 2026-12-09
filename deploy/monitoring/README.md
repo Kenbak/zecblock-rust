@@ -250,9 +250,30 @@ the public internet (`blackbox/blackbox.yml`). Each target carries `service`,
   exporter stops.
 - Dashboard: Grafana "Public uptime" (`zecblock-public-uptime`).
 
+## PostgreSQL health (primary)
+
+`zecblock-pg-exporter.timer` runs `exporters/zecblock-pg-exporter.py` every
+30 s as `zecblock-monitor` → role `zecblock_monitor`. It writes
+`zecblock_pg.prom` for node_exporter's textfile collector, so no new port is
+opened.
+- **Privileged views:** `pg_stat_activity` and `pg_stat_replication` are read
+  only through the SECURITY DEFINER functions in `sql/pg-health-functions.sql`,
+  which return counts, ages, sizes and lag. No query text, user names, client
+  addresses or rows are exported, and the role is not given `pg_monitor`.
+- **Install:** `install.py primary-pg`, then the printed SQL step (once, no
+  restart), then enable the timer.
+- **Replica names:** `16/main` is the passive standby and
+  `ask_public_core_v1` is the Ask analytics feed. The dashboard shows them as
+  "Standby" and "Ask analytics".
+- **Alerts:** `StandbyDisconnected`, `AskFeedDisconnected`, `ReplicaLagging`,
+  `ReplicationSlotRetainingWAL`, `PostgresConnectionsHigh`,
+  `PostgresLongQuery`, `PostgresIdleInTransaction`, `PostgresMetricsFailing`.
+  Thresholds marked "initial" need tuning after a week of data.
+- **Dashboard:** Grafana "Database" (`zecblock-database`).
+
 ## Not covered yet
 
-- PostgreSQL replication/pool (`postgres_exporter`) and backup age.
+- PostgreSQL on the standby and analytics hosts themselves, and backup age.
 - Probes from a second and third region (today only the monitor in FRA1
   probes); BetterStack still covers public uptime separately.
 - Vultr South America/Africa observers (targets reserved, not listed).

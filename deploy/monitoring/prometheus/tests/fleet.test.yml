@@ -560,3 +560,29 @@ tests:
               summary: "Our monitor has not been able to load the Testnet API from the internet for 5 minutes."
               impact: "People using this network's explorer or API are getting errors. Mainnet is not affected."
               action: "Open it yourself to confirm, then check that network's server: node, indexer and API services."
+
+  - name: Ask feed disconnect alerts after 5 minutes while the exporter works
+    interval: 30s
+    input_series:
+      - series: 'zecblock_pg_exporter_up{instance="10.77.0.1:9100",host="primary"}'
+        values: '1x20'
+      - series: 'zecblock_pg_replica_replay_lag_bytes{instance="10.77.0.1:9100",host="primary",replica="16/main",state="streaming"}'
+        values: '0x20'
+      - series: 'zecblock_pg_replica_replay_lag_bytes{instance="10.77.0.1:9100",host="primary",replica="ask_public_core_v1",state="streaming"}'
+        values: '0 0 stale'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AskFeedDisconnected
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: AskFeedDisconnected
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary}
+            exp_annotations:
+              title: "Ask analytics feed not connected"
+              summary: "The Ask research database has not been receiving data from the main database for 5 minutes."
+              impact: "Ask research answers go stale and research is marked unavailable."
+              action: "On the analytics server, check that PostgreSQL is running (systemctl status postgresql@16-main) and read the Ask feed runbook in the wiki."
+      - eval_time: 7m
+        alertname: StandbyDisconnected
+        exp_alerts: []

@@ -246,10 +246,24 @@ def install_primary_capture(plan, network):
           f'Then: systemctl enable --now zecblock-capture-exporter@{network}.timer')
 
 
+def install_primary_pg(plan):
+    """Aggregate PostgreSQL health exporter on the primary (textfile, no new port)."""
+    ensure_user(plan, 'zecblock-monitor')
+    plan.copy(HERE / 'exporters/zecblock-pg-exporter.py', OPT / 'bin/zecblock-pg-exporter.py', 0o755)
+    units = HERE / 'systemd'
+    for name in ('zecblock-pg-exporter.service', 'zecblock-pg-exporter.timer'):
+        plan.copy(units / name, f'/etc/systemd/system/{name}')
+    plan.run('systemctl', 'daemon-reload')
+    print('\nBefore enabling (once, no restart):\n'
+          f'  sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d zcash_explorer_mainnet -f {HERE / "sql/pg-health-functions.sql"}\n'
+          '  (requires sql/monitor-role.sql, pg_ident and pg_hba from the primary-capture step)\n'
+          'Then: systemctl enable --now zecblock-pg-exporter.timer\n')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
-    for name in ('monitor', 'host', 'primary-capture'):
+    for name in ('monitor', 'host', 'primary-capture', 'primary-pg'):
         p = sub.add_parser(name)
         p.add_argument('--dry-run', action='store_true')
         if name == 'host':
@@ -264,6 +278,8 @@ def main(argv=None):
         install_monitor(plan)
     elif args.cmd == 'host':
         install_host(plan, args.wg_ip)
+    elif args.cmd == 'primary-pg':
+        install_primary_pg(plan)
     else:
         install_primary_capture(plan, args.network)
 
