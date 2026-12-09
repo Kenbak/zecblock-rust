@@ -634,13 +634,13 @@ impl PostgresWriter {
                     expiry_height, sapling_spend_count, sapling_output_count,
                     sprout_joinsplit_count, has_sprout,
                     orchard_anchor, ironwood_anchor, has_shielded_data,
-                    value_balance_sprout, has_bonsai
+                    value_balance_sprout, has_bonsai, zip233_amount
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9,
                     $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
                     $20, $21, $22, $23,
                     $24, $25, $26, $27, $28,
-                    $29, $30, $31, $32, $33
+                    $29, $30, $31, $32, $33, $34
                 )
                 ON CONFLICT (txid) DO UPDATE SET
                     block_height = EXCLUDED.block_height,
@@ -664,7 +664,8 @@ impl PostgresWriter {
                     ironwood_anchor = EXCLUDED.ironwood_anchor,
                     has_shielded_data = EXCLUDED.has_shielded_data,
                     value_balance_sprout = EXCLUDED.value_balance_sprout,
-                    has_bonsai = EXCLUDED.has_bonsai
+                    has_bonsai = EXCLUDED.has_bonsai,
+                    zip233_amount = EXCLUDED.zip233_amount
                 "#,
                 )
                 .bind(&tx.txid) // $1
@@ -702,6 +703,7 @@ impl PostgresWriter {
                 .bind(has_shielded_data) // $31
                 .bind(tx.sprout_value_balance) // $32
                 .bind(tx.has_bonsai()) // $33
+                .bind(tx.zip233_amount) // $34 (NULL before v7)
                 .execute(&mut *db_tx)
                 .await?;
 
@@ -1022,7 +1024,7 @@ impl PostgresWriter {
                     expiry_height, sapling_spend_count, sapling_output_count,
                     sprout_joinsplit_count, has_sprout,
                     orchard_anchor, ironwood_anchor, has_shielded_data,
-                    value_balance_sprout, has_bonsai
+                    value_balance_sprout, has_bonsai, zip233_amount
                 ) "#,
             );
             query.push_values(chunk.iter().enumerate(), |mut row, (index, tx)| {
@@ -1067,7 +1069,8 @@ impl PostgresWriter {
                     .push_bind(&tx.ironwood_anchor)
                     .push_bind(has_shielded_data)
                     .push_bind(tx.sprout_value_balance)
-                    .push_bind(tx.has_bonsai());
+                    .push_bind(tx.has_bonsai())
+                    .push_bind(tx.zip233_amount);
             });
             query.push(
                 r#"
@@ -1093,7 +1096,8 @@ impl PostgresWriter {
                     ironwood_anchor = EXCLUDED.ironwood_anchor,
                     has_shielded_data = EXCLUDED.has_shielded_data,
                     value_balance_sprout = EXCLUDED.value_balance_sprout,
-                    has_bonsai = EXCLUDED.has_bonsai
+                    has_bonsai = EXCLUDED.has_bonsai,
+                    zip233_amount = EXCLUDED.zip233_amount
                 "#,
             );
             query.build().execute(&mut **db_tx).await?;
@@ -2603,6 +2607,7 @@ mod integrity_write_tests {
             orchard_anchor: None,
             ironwood_anchor: None,
             v7_fee: None,
+            zip233_amount: None,
             fee: None,
             vin: vec![TransparentInput {
                 txid: "00".repeat(32),

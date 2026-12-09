@@ -55,6 +55,13 @@ pub struct Transaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v7_fee: Option<i64>,
 
+    /// ZIP 233 amount removed from circulation (the negated NSM value pool
+    /// delta), in zatoshis. It leaves the chain value pools and is paid to no
+    /// one. `Some(0)` for a v7 transaction that removes nothing, `None` before
+    /// v7. Stored as `transactions.zip233_amount` (migration 060).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip233_amount: Option<i64>,
+
     // Computed
     pub fee: Option<i64>,
 
@@ -172,6 +179,7 @@ mod tests {
             orchard_anchor: None,
             ironwood_anchor: None,
             v7_fee: None,
+            zip233_amount: None,
             fee: None,
             vin: vec![],
             vout: script_types
