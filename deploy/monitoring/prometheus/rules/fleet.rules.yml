@@ -595,6 +595,29 @@ groups:
           summary: "The API refused {{ $value | printf \"%.0f\" }} requests over its rate limits in 10 minutes."
           impact: "The limits are doing their job; a heavy client is being slowed down."
           action: "Nothing to do unless real users report errors."
+      - alert: ApiServerErrors
+        # Initial threshold: more than 2% of outside requests failing with 5xx.
+        expr: >
+          sum by (host) (rate(zecblock_api_route_requests_total{class="5xx"}[5m]))
+          / sum by (host) (rate(zecblock_api_route_requests_total[5m])) > 0.02
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "API is returning errors"
+          summary: "{{ $value | humanizePercentage }} of API requests have failed with a server error for 10 minutes."
+          impact: "Pages and apps that use those API routes show errors or missing data."
+          action: "Open the API dashboard in Grafana to see which routes fail, then check journalctl -u zcash-api-mainnet -n 100."
+      - alert: ApiSlowResponses
+        # Initial threshold: the slowest 5% of requests take over 2 s.
+        expr: >
+          histogram_quantile(0.95, sum by (host, le) (rate(zecblock_api_route_duration_seconds_bucket{route!~"rejected|unmatched"}[5m]))) > 2
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "API is slow"
+          summary: "The slowest 5% of API requests have taken more than {{ $value | humanize }} s for 10 minutes."
+          impact: "The website feels sluggish and some requests may time out."
+          action: "Open the API dashboard to find the slow routes, then check the Database dashboard for stuck queries."
       - alert: ApiTrafficMetricsStale
         expr: time() - zecblock_api_metrics_updated_seconds > 300
         for: 5m
