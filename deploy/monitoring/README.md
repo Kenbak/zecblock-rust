@@ -146,8 +146,8 @@ Each step has a check; stop on failure.
    for testnet only where that database lives. Accept:
    `zecblock_capture_exporter_up{network="mainnet"} 1` and one series per
    `block_capture_observers` row. Writer, API and replication must be unchanged.
-7. **Zakura metrics** (unverified, owner approval: it restarts a node): confirm
-   the production Zakura build serves Prometheus metrics, set `[metrics]
+7. **Zakura metrics** (live on all six nodes since 2026-12-09; owner approval:
+   it restarts a node). Zakura 1.9.1 serves Prometheus metrics by default. Set `[metrics]
    endpoint_addr = "10.77.0.N:9999"` (never `0.0.0.0`), restart that node in a
    maintenance window (standby first, primary last), allow
    `ufw allow in on wg0 from 10.77.0.10 to 10.77.0.N port 9999 proto tcp`. Check
@@ -234,10 +234,56 @@ alerts; `CaptureExporterDown` mutes capture/census alerts for that network;
 Thresholds marked "initial" in the rules (receipt, gossip and snapshot
 cadences) are first guesses; tune them after a week of real data.
 
+## Public uptime probes
+
+`prometheus-blackbox-exporter` (Ubuntu package, `127.0.0.1:9115`) on the monitor
+loads every site and API in `prometheus/targets/probes.yml` every 30 s through
+the public internet (`blackbox/blackbox.yml`). Each target carries `service`,
+`network`, `kind` and `importance` labels.
+- Testnet and Crosslink websites have Vercel's bot challenge on, so a probe
+  gets a 429 challenge page. They use the `http_edge` module, which counts that
+  as "edge up"; their APIs are probed normally.
+- Alerts: `PublicServiceDown` (critical services, 2 min) and
+  `PublicServiceDownMinor` (other networks, 5 min). `PublicServiceSlow`
+  fires after more than 5 s for 10 min (an initial threshold),
+  `CertificateExpiringSoon` below 14 days, and `UptimeProbesDown` if the
+  exporter stops.
+- Dashboard: Grafana "Public uptime" (`zecblock-public-uptime`).
+
+## PostgreSQL health (primary)
+
+`zecblock-pg-exporter.timer` runs `exporters/zecblock-pg-exporter.py` every
+30 s as `zecblock-monitor` → role `zecblock_monitor`. It writes
+`zecblock_pg.prom` for node_exporter's textfile collector, so no new port is
+opened.
+- **Privileged views:** `pg_stat_activity` and `pg_stat_replication` are read
+  only through the SECURITY DEFINER functions in `sql/pg-health-functions.sql`,
+  which return counts, ages, sizes and lag. No query text, user names, client
+  addresses or rows are exported, and the role is not given `pg_monitor`.
+- **Install:** `install.py primary-pg`, then the printed SQL step (once, no
+  restart), then enable the timer.
+- **Replica names:** `16/main` is the passive standby and
+  `ask_public_core_v1` is the Ask analytics feed. The dashboard shows them as
+  "Standby" and "Ask analytics".
+- **Alerts:** `StandbyDisconnected`, `AskFeedDisconnected`, `ReplicaLagging`,
+  `ReplicationSlotRetainingWAL`, `PostgresConnectionsHigh`,
+  `PostgresLongQuery`, `PostgresIdleInTransaction`, `PostgresMetricsFailing`.
+  Thresholds marked "initial" need tuning after a week of data.
+- **Dashboard:** Grafana "Database" (`zecblock-database`).
+
+## Zcash node metrics
+
+Each Zakura node serves its own metrics on `<wg-ip>:9999`, scraped by job
+`zakura`. Grafana "Zcash nodes" (`zecblock-nodes`) shows, per node: up/down,
+blocks behind the best node on its network, peers, height, version, mempool
+size and chain-data disk use. Enabling it on a node restarts that node; on the
+primary, `lightwalletd` must be started again afterwards (its unit `Requires=`
+zakurad).
+
 ## Not covered yet
 
-- PostgreSQL replication/pool (`postgres_exporter`) and backup age.
-- External probes (`blackbox_exporter` from 2–3 regions); BetterStack covers
-  public uptime today.
+- PostgreSQL on the standby and analytics hosts themselves, and backup age.
+- Probes from a second and third region (today only the monitor in FRA1
+  probes); BetterStack still covers public uptime separately.
 - Vultr South America/Africa observers (targets reserved, not listed).
 - A public status page (later, separate).

@@ -527,3 +527,62 @@ tests:
               summary: "The API's traffic counters have not been updated for 12m 0s."
               impact: "Traffic spikes and overload will not be noticed."
               action: "Check the API is running and that /run/zecblock-api-mainnet/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."
+
+  - name: critical public service down pages after 2 minutes, minor after 5
+    interval: 30s
+    input_series:
+      - series: 'probe_success{job="probe",url="https://api.zecblock.com/health",service="API",network="mainnet",kind="api",importance="critical"}'
+        values: '1 0x12'
+      - series: 'probe_success{job="probe",url="https://api.testnet.zecblock.com/health",service="Testnet API",network="testnet",kind="api",importance="warning"}'
+        values: '1 0x12'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PublicServiceDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PublicServiceDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: probe, url: "https://api.zecblock.com/health", service: API, network: mainnet, kind: api, importance: critical}
+            exp_annotations:
+              title: "API is down"
+              summary: "Our monitor has not been able to load the API from the internet for 2 minutes."
+              impact: "Visitors and API users are probably getting errors right now."
+              action: "Open the site yourself. If it fails, check the main server and Vercel's status; the Zcash node, indexer or API may have stopped."
+      - eval_time: 3m
+        alertname: PublicServiceDownMinor
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PublicServiceDownMinor
+        exp_alerts:
+          - exp_labels: {severity: warning, job: probe, url: "https://api.testnet.zecblock.com/health", service: "Testnet API", network: testnet, kind: api, importance: warning}
+            exp_annotations:
+              title: "Testnet API is down"
+              summary: "Our monitor has not been able to load the Testnet API from the internet for 5 minutes."
+              impact: "People using this network's explorer or API are getting errors. Mainnet is not affected."
+              action: "Open it yourself to confirm, then check that network's server: node, indexer and API services."
+
+  - name: Ask feed disconnect alerts after 5 minutes while the exporter works
+    interval: 30s
+    input_series:
+      - series: 'zecblock_pg_exporter_up{instance="10.77.0.1:9100",host="primary"}'
+        values: '1x20'
+      - series: 'zecblock_pg_replica_replay_lag_bytes{instance="10.77.0.1:9100",host="primary",replica="16/main",state="streaming"}'
+        values: '0x20'
+      - series: 'zecblock_pg_replica_replay_lag_bytes{instance="10.77.0.1:9100",host="primary",replica="ask_public_core_v1",state="streaming"}'
+        values: '0 0 stale'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AskFeedDisconnected
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: AskFeedDisconnected
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary}
+            exp_annotations:
+              title: "Ask analytics feed not connected"
+              summary: "The Ask research database has not been receiving data from the main database for 5 minutes."
+              impact: "Ask research answers go stale and research is marked unavailable."
+              action: "On the analytics server, check that PostgreSQL is running (systemctl status postgresql@16-main) and read the Ask feed runbook in the wiki."
+      - eval_time: 7m
+        alertname: StandbyDisconnected
+        exp_alerts: []
