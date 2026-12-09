@@ -162,9 +162,15 @@ Each step has a check; stop on failure.
 
 ### Access
 
-Grafana and Prometheus are on loopback. Use an SSH tunnel:
-`ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 <monitor>`, then open
-`http://localhost:3000`. Do not expose either port publicly.
+Grafana and Prometheus are on loopback. Day-to-day access is Tailscale
+(2026-12-09): the monitor is in the owner's tailnet, and `tailscale serve
+--bg --https=443 http://127.0.0.1:3000` publishes Grafana as
+`https://<monitor>.<tailnet>.ts.net`, reachable only from devices signed in
+to that tailnet. It is not a Funnel. UFW allows 443/tcp on `tailscale0` only.
+Grafana's `domain`/`root_url` are set to that name in the live
+`/etc/grafana/grafana.ini`. Fallback: an SSH tunnel,
+`ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 <monitor>`. Do not expose
+either port publicly.
 
 ### Changing config
 
