@@ -789,7 +789,11 @@
               }
             ]
           },
-          "decimals": 0
+          "decimals": 0,
+          "noValue": "No server errors",
+          "color": {
+            "mode": "thresholds"
+          }
         },
         "overrides": []
       },
