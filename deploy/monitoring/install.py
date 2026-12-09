@@ -134,6 +134,11 @@ def install_monitor(plan):
         ensure_user(plan, user)
     plan.run('apt-get', 'install', '-y', 'prometheus-node-exporter', 'python3')
     plan.write('/etc/default/prometheus-node-exporter', node_exporter_args('127.0.0.1:9100'))
+    # Public uptime probes: Ubuntu's package (security updates via unattended-upgrades), loopback only.
+    plan.run('apt-get', 'install', '-y', 'prometheus-blackbox-exporter')
+    plan.copy(HERE / 'blackbox/blackbox.yml', '/etc/prometheus/blackbox.yml')
+    plan.write('/etc/default/prometheus-blackbox-exporter',
+               'ARGS="--web.listen-address=127.0.0.1:9115 --config.file=/etc/prometheus/blackbox.yml"\n')
     if not plan.dry_run:
         work = pathlib.Path(tempfile.mkdtemp(prefix='zecblock-monitor-'))
         for key in ('PROMETHEUS', 'ALERTMANAGER'):
@@ -169,7 +174,8 @@ def install_monitor(plan):
         plan.copy(p, ETC / 'grafana/provisioning/datasources' / p.name)
     for p in sorted((HERE / 'grafana/provisioning/dashboards').glob('*.yml')):
         plan.copy(p, ETC / 'grafana/provisioning/dashboards' / p.name)
-    plan.copy(HERE / 'grafana/dashboards/zecblock-fleet.json', ETC / 'grafana/dashboards/zecblock-fleet.json')
+    for p in sorted((HERE / 'grafana/dashboards').glob('*.json')):
+        plan.copy(p, ETC / 'grafana/dashboards' / p.name)
     plan.copy(HERE / 'grafana/grafana.ini', '/etc/grafana/grafana.ini', 0o640)
     plan.run('chgrp', 'grafana', '/etc/grafana/grafana.ini')
 
@@ -184,7 +190,8 @@ def install_monitor(plan):
     # fresh textfile run before it starts serving after a reboot.
     plan.run('systemctl', 'enable', 'zecblock-host-textfile.service')
     plan.run('systemctl', 'enable', '--now', 'prometheus-node-exporter', 'zecblock-prometheus',
-             'zecblock-host-textfile.timer')
+             'zecblock-host-textfile.timer', 'prometheus-blackbox-exporter')
+    plan.run('systemctl', 'restart', 'prometheus-blackbox-exporter')
 
     missing = [n for n in ('telegram.env', 'telegram-bot-token', 'grafana.env') if not (ETC / n).is_file()]
     if missing:

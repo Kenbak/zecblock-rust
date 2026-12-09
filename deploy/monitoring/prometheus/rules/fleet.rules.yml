@@ -640,3 +640,54 @@ groups:
           summary: "{{ $value | printf \"%.0f\" }} {{ $labels.integration }} notifications failed to send in 15 minutes."
           impact: "You may be missing other alerts right now."
           action: "Check the Telegram bot token and chat on the monitoring server: journalctl -u alertmanager -n 50."
+
+  # Public uptime, probed from the monitor (FRA1) through the public internet.
+  # Labels on every probe series: service, network, kind (site|api), importance.
+  - name: zecblock-public
+    rules:
+      - alert: PublicServiceDown
+        expr: probe_success{job="probe",importance="critical"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          title: "{{ $labels.service }} is down"
+          summary: "Our monitor has not been able to load the {{ $labels.service }} from the internet for 2 minutes."
+          impact: "Visitors and API users are probably getting errors right now."
+          action: "Open the site yourself. If it fails, check the main server and Vercel's status; the Zcash node, indexer or API may have stopped."
+      - alert: PublicServiceDownMinor
+        expr: probe_success{job="probe",importance="warning"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "{{ $labels.service }} is down"
+          summary: "Our monitor has not been able to load the {{ $labels.service }} from the internet for 5 minutes."
+          impact: "People using this network's explorer or API are getting errors. Mainnet is not affected."
+          action: "Open it yourself to confirm, then check that network's server: node, indexer and API services."
+      - alert: PublicServiceSlow
+        # Initial threshold; tune after a week of data.
+        expr: probe_success{job="probe"} == 1 and probe_duration_seconds{job="probe"} > 5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "{{ $labels.service }} is slow"
+          summary: "The {{ $labels.service }} has taken more than 5 seconds to load for 10 minutes (last: {{ $value | humanize }} s)."
+          impact: "Pages feel broken to visitors even though they eventually load."
+          action: "Look for a traffic spike or a slow database on the server behind it."
+      - alert: CertificateExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry{job="probe"} - time()) / 86400 < 14
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          title: "Security certificate expires soon"
+          summary: "The HTTPS certificate for the {{ $labels.service }} expires in {{ $value | humanize }} days."
+          impact: "When it expires, browsers will show a security warning and block the site."
+          action: "Check that automatic renewal (certbot or Vercel) is working and renew it now."
+      - alert: UptimeProbesDown
+        expr: up{job="blackbox"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Uptime checks stopped"
+          summary: "The tool that checks our public sites from the monitor is not running."
+          impact: "We would not get an alert if the website or API went down."
+          action: "On the monitor, run: systemctl restart prometheus-blackbox-exporter."

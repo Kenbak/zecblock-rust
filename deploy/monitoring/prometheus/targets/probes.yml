@@ -1,0 +1,20 @@
+# Public uptime probes, run by blackbox_exporter on the monitor every 30 s.
+# Labels: service = short name shown on the dashboard and in alerts,
+# network, kind (site|api), module (blackbox module), importance
+# (critical pages now, warning looks today).
+- targets: ['https://zecblock.com/']
+  labels: {service: "Website", network: mainnet, kind: site, module: http_200, importance: critical}
+- targets: ['https://api.zecblock.com/health']
+  labels: {service: "API", network: mainnet, kind: api, module: http_200, importance: critical}
+- targets: ['https://testnet.zecblock.com/']
+  labels: {service: "Testnet website", network: testnet, kind: site, module: http_edge, importance: warning}
+- targets: ['https://api.testnet.zecblock.com/health']
+  labels: {service: "Testnet API", network: testnet, kind: api, module: http_200, importance: warning}
+- targets: ['https://crosslink.zecblock.com/']
+  labels: {service: "Crosslink website", network: crosslink, kind: site, module: http_edge, importance: warning}
+- targets: ['https://api.crosslink.zecblock.com/health']
+  labels: {service: "Crosslink API", network: crosslink, kind: api, module: http_200, importance: warning}
+- targets: ['https://bonsai-testnet.zecblock.com/']
+  labels: {service: "Bonsai website", network: bonsai-testnet, kind: site, module: http_200, importance: warning}
+- targets: ['https://api.bonsai-testnet.zecblock.com/health']
+  labels: {service: "Bonsai API", network: bonsai-testnet, kind: api, module: http_200, importance: warning}

@@ -234,10 +234,26 @@ alerts; `CaptureExporterDown` mutes capture/census alerts for that network;
 Thresholds marked "initial" in the rules (receipt, gossip and snapshot
 cadences) are first guesses; tune them after a week of real data.
 
+## Public uptime probes
+
+`prometheus-blackbox-exporter` (Ubuntu package, `127.0.0.1:9115`) on the monitor
+loads every site and API in `prometheus/targets/probes.yml` every 30 s through
+the public internet (`blackbox/blackbox.yml`). Each target carries `service`,
+`network`, `kind` and `importance` labels.
+- Testnet and Crosslink websites have Vercel's bot challenge on, so a probe
+  gets a 429 challenge page. They use the `http_edge` module, which counts that
+  as "edge up"; their APIs are probed normally.
+- Alerts: `PublicServiceDown` (critical services, 2 min) and
+  `PublicServiceDownMinor` (other networks, 5 min). `PublicServiceSlow`
+  fires after more than 5 s for 10 min (an initial threshold),
+  `CertificateExpiringSoon` below 14 days, and `UptimeProbesDown` if the
+  exporter stops.
+- Dashboard: Grafana "Public uptime" (`zecblock-public-uptime`).
+
 ## Not covered yet
 
 - PostgreSQL replication/pool (`postgres_exporter`) and backup age.
-- External probes (`blackbox_exporter` from 2–3 regions); BetterStack covers
-  public uptime today.
+- Probes from a second and third region (today only the monitor in FRA1
+  probes); BetterStack still covers public uptime separately.
 - Vultr South America/Africa observers (targets reserved, not listed).
 - A public status page (later, separate).

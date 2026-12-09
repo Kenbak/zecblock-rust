@@ -527,3 +527,36 @@ tests:
               summary: "The API's traffic counters have not been updated for 12m 0s."
               impact: "Traffic spikes and overload will not be noticed."
               action: "Check the API is running and that /run/zecblock-api-mainnet/zecblock_api.prom is being written: systemctl status zcash-api-mainnet."
+
+  - name: critical public service down pages after 2 minutes, minor after 5
+    interval: 30s
+    input_series:
+      - series: 'probe_success{job="probe",url="https://api.zecblock.com/health",service="API",network="mainnet",kind="api",importance="critical"}'
+        values: '1 0x12'
+      - series: 'probe_success{job="probe",url="https://api.testnet.zecblock.com/health",service="Testnet API",network="testnet",kind="api",importance="warning"}'
+        values: '1 0x12'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PublicServiceDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PublicServiceDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: probe, url: "https://api.zecblock.com/health", service: API, network: mainnet, kind: api, importance: critical}
+            exp_annotations:
+              title: "API is down"
+              summary: "Our monitor has not been able to load the API from the internet for 2 minutes."
+              impact: "Visitors and API users are probably getting errors right now."
+              action: "Open the site yourself. If it fails, check the main server and Vercel's status; the Zcash node, indexer or API may have stopped."
+      - eval_time: 3m
+        alertname: PublicServiceDownMinor
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PublicServiceDownMinor
+        exp_alerts:
+          - exp_labels: {severity: warning, job: probe, url: "https://api.testnet.zecblock.com/health", service: "Testnet API", network: testnet, kind: api, importance: warning}
+            exp_annotations:
+              title: "Testnet API is down"
+              summary: "Our monitor has not been able to load the Testnet API from the internet for 5 minutes."
+              impact: "People using this network's explorer or API are getting errors. Mainnet is not affected."
+              action: "Open it yourself to confirm, then check that network's server: node, indexer and API services."
