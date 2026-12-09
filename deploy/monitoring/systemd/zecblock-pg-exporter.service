@@ -1,0 +1,31 @@
+# Primary only. Aggregate PostgreSQL health for the monitor (textfile, no port).
+[Unit]
+Description=ZecBlock PostgreSQL health metrics
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=zecblock-monitor
+Group=zecblock-monitor
+# OS user zecblock-monitor maps to DB role zecblock_monitor via pg_ident (map zecblock_monitor).
+Environment=PGUSER=zecblock_monitor
+StateDirectory=zecblock-pg-exporter
+StateDirectoryMode=0755
+ExecStart=/usr/bin/python3 /opt/zecblock-monitor/bin/zecblock-pg-exporter.py \
+  --database zcash_explorer_mainnet --dir /var/lib/zecblock-pg-exporter
+# The exporter always writes a file (zecblock_pg_exporter_up 0 on errors);
+# root then publishes it atomically into node_exporter's textfile directory.
+ExecStartPost=+/bin/sh -c 'cp /var/lib/zecblock-pg-exporter/zecblock_pg.prom /var/lib/prometheus/node-exporter/.zecblock_pg.prom.tmp && mv -f /var/lib/prometheus/node-exporter/.zecblock_pg.prom.tmp /var/lib/prometheus/node-exporter/zecblock_pg.prom'
+TimeoutStartSec=40
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

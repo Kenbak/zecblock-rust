@@ -202,6 +202,26 @@ class HostTextfileTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertFalse(host.valid_api_metrics(line + '\n'))
 
+    def test_api_route_metrics_allowlisted_by_pattern_only(self):
+        ok = (
+            '# HELP zecblock_api_route_duration_seconds Response time per route pattern.\n'
+            '# TYPE zecblock_api_route_duration_seconds histogram\n'
+            'zecblock_api_route_requests_total{route="/v1/blocks/:height",method="GET",class="2xx"} 3\n'
+            'zecblock_api_route_requests_total{route="unmatched",method="OTHER",class="4xx"} 1\n'
+            'zecblock_api_route_duration_seconds_bucket{route="/v1/blocks/:height",le="0.05"} 2\n'
+            'zecblock_api_route_duration_seconds_bucket{route="/v1/blocks/:height",le="+Inf"} 3\n'
+            'zecblock_api_route_duration_seconds_sum{route="/v1/blocks/:height"} 0.42\n'
+            'zecblock_api_route_duration_seconds_count{route="/v1/blocks/:height"} 3\n'
+        )
+        self.assertTrue(host.valid_api_metrics(ok))
+        for line in ('zecblock_api_route_requests_total{route="/x",method="GET",class="2xx",ip="1.2.3.4"} 1',
+                     'zecblock_api_route_requests_total{route="/a?b",method="GET",class="2xx"} 1',
+                     'zecblock_api_route_requests_total{route="/x",method="DELETE",class="2xx"} 1',
+                     'zecblock_api_route_duration_seconds{route="/x"} 1',
+                     'zecblock_api_route_duration_seconds_bucket{route="/x",le="soon"} 1'):
+            with self.subTest(line=line):
+                self.assertFalse(host.valid_api_metrics(line + '\n'))
+
     def test_api_metrics_stale_copy_removed_when_source_gone(self):
         with tempfile.TemporaryDirectory() as d:
             host.write_atomic(d, 'zecblock_api.prom', 'zecblock_api_requests_total 1\n')
@@ -388,6 +408,7 @@ class ConsistencyTests(unittest.TestCase):
     DASHBOARD = json.loads((ROOT / 'grafana/dashboards/zecblock-fleet.json').read_text())
     EXPORTER_SOURCES = ((ROOT / 'exporters/zecblock-host-textfile.py').read_text()
                         + (ROOT / 'exporters/zecblock-capture-exporter.py').read_text()
+                        + (ROOT / 'exporters/zecblock-pg-exporter.py').read_text()
                         + (ROOT.parent / 'health-alert-metrics.py').read_text())
     # Written by the explorer repository's server/deploy/check-ops-health.sh and
     # (API traffic, relayed by zecblock-host-textfile) server/api/abuse-guards.js.

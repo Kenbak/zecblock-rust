@@ -9,8 +9,7 @@
 groups:
   - name: zecblock-recording
     rules:
-      # UNVERIFIED Zakura metric names (Zebra-derived). Fix here only if the
-      # production build names them differently; alerts and dashboard use these.
+      # Zakura metric names, verified on 1.9.1 (2026-12-09). Alerts and dashboards use these.
       - record: zecblock:zakura_tip_height
         expr: >
           max by (host, network) (state_full_verifier_committed_block_height)
@@ -596,6 +595,29 @@ groups:
           summary: "The API refused {{ $value | printf \"%.0f\" }} requests over its rate limits in 10 minutes."
           impact: "The limits are doing their job; a heavy client is being slowed down."
           action: "Nothing to do unless real users report errors."
+      - alert: ApiServerErrors
+        # Initial threshold: more than 2% of outside requests failing with 5xx.
+        expr: >
+          sum by (host) (rate(zecblock_api_route_requests_total{class="5xx"}[5m]))
+          / sum by (host) (rate(zecblock_api_route_requests_total[5m])) > 0.02
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "API is returning errors"
+          summary: "{{ $value | humanizePercentage }} of API requests have failed with a server error for 10 minutes."
+          impact: "Pages and apps that use those API routes show errors or missing data."
+          action: "Open the API dashboard in Grafana to see which routes fail, then check journalctl -u zcash-api-mainnet -n 100."
+      - alert: ApiSlowResponses
+        # Initial threshold: the slowest 5% of requests take over 2 s.
+        expr: >
+          histogram_quantile(0.95, sum by (host, le) (rate(zecblock_api_route_duration_seconds_bucket{route!~"rejected|unmatched"}[5m]))) > 2
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "API is slow"
+          summary: "The slowest 5% of API requests have taken more than {{ $value | humanize }} s for 10 minutes."
+          impact: "The website feels sluggish and some requests may time out."
+          action: "Open the API dashboard to find the slow routes, then check the Database dashboard for stuck queries."
       - alert: ApiTrafficMetricsStale
         expr: time() - zecblock_api_metrics_updated_seconds > 300
         for: 5m
@@ -640,3 +662,134 @@ groups:
           summary: "{{ $value | printf \"%.0f\" }} {{ $labels.integration }} notifications failed to send in 15 minutes."
           impact: "You may be missing other alerts right now."
           action: "Check the Telegram bot token and chat on the monitoring server: journalctl -u alertmanager -n 50."
+
+  # Public uptime, probed from the monitor (FRA1) through the public internet.
+  # Labels on every probe series: service, network, kind (site|api), importance.
+  - name: zecblock-public
+    rules:
+      - alert: PublicServiceDown
+        expr: probe_success{job="probe",importance="critical"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          title: "{{ $labels.service }} is down"
+          summary: "Our monitor has not been able to load the {{ $labels.service }} from the internet for 2 minutes."
+          impact: "Visitors and API users are probably getting errors right now."
+          action: "Open the site yourself. If it fails, check the main server and Vercel's status; the Zcash node, indexer or API may have stopped."
+      - alert: PublicServiceDownMinor
+        expr: probe_success{job="probe",importance="warning"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "{{ $labels.service }} is down"
+          summary: "Our monitor has not been able to load the {{ $labels.service }} from the internet for 5 minutes."
+          impact: "People using this network's explorer or API are getting errors. Mainnet is not affected."
+          action: "Open it yourself to confirm, then check that network's server: node, indexer and API services."
+      - alert: PublicServiceSlow
+        # Initial threshold; tune after a week of data.
+        expr: probe_success{job="probe"} == 1 and probe_duration_seconds{job="probe"} > 5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "{{ $labels.service }} is slow"
+          summary: "The {{ $labels.service }} has taken more than 5 seconds to load for 10 minutes (last: {{ $value | humanize }} s)."
+          impact: "Pages feel broken to visitors even though they eventually load."
+          action: "Look for a traffic spike or a slow database on the server behind it."
+      - alert: CertificateExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry{job="probe"} - time()) / 86400 < 14
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          title: "Security certificate expires soon"
+          summary: "The HTTPS certificate for the {{ $labels.service }} expires in {{ $value | humanize }} days."
+          impact: "When it expires, browsers will show a security warning and block the site."
+          action: "Check that automatic renewal (certbot or Vercel) is working and renew it now."
+      - alert: UptimeProbesDown
+        expr: up{job="blackbox"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Uptime checks stopped"
+          summary: "The tool that checks our public sites from the monitor is not running."
+          impact: "We would not get an alert if the website or API went down."
+          action: "On the monitor, run: systemctl restart prometheus-blackbox-exporter."
+
+  # PostgreSQL on the primary, from zecblock-pg-exporter (aggregates only).
+  # Replica names: "16/main" is the passive standby, "ask_public_core_v1" the Ask analytics feed.
+  - name: zecblock-postgres
+    rules:
+      - alert: PostgresMetricsFailing
+        expr: zecblock_pg_exporter_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Database readings failing"
+          summary: "The script that reads database health on this server has failed for 5 minutes."
+          impact: "If the database itself is down, the website and API are down too. Otherwise only the dashboard is blind."
+          action: "Check the database: systemctl status postgresql@16-main, then journalctl -u zecblock-pg-exporter -n 20."
+      - alert: PostgresConnectionsHigh
+        # Initial threshold.
+        expr: sum by (host) (zecblock_pg_connections) / on (host) zecblock_pg_max_connections > 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Database connections nearly full"
+          summary: "The database is using {{ $value | humanizePercentage }} of its allowed connections."
+          impact: "When it reaches 100%, new API requests and the indexer start failing."
+          action: "Look for a stuck job or a traffic spike. Restarting the API frees its connections."
+      - alert: PostgresLongQuery
+        # Initial threshold.
+        expr: zecblock_pg_oldest_active_query_seconds > 300
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "A database query is stuck"
+          summary: "One database query has been running for {{ $value | humanizeDuration }}."
+          impact: "Long queries hold locks and slow everything else down, including the indexer."
+          action: "Find it with: SELECT pid, now()-query_start, left(query,80) FROM pg_stat_activity WHERE state='active' ORDER BY 2 DESC; cancel it with pg_cancel_backend(pid) if it is not a planned job."
+      - alert: PostgresIdleInTransaction
+        expr: zecblock_pg_oldest_idle_in_transaction_seconds > 600
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "A database session is holding a transaction open"
+          summary: "A session has sat idle inside a transaction for {{ $value | humanizeDuration }}."
+          impact: "It blocks cleanup (vacuum) and can hold locks, so tables bloat and queries slow down."
+          action: "Find it in pg_stat_activity (state 'idle in transaction') and end it with pg_terminate_backend(pid) if it is not expected."
+      - alert: StandbyDisconnected
+        expr: zecblock_pg_exporter_up == 1 unless on (host) zecblock_pg_replica_replay_lag_bytes{replica="16/main"}
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Standby database not connected"
+          summary: "The backup (standby) database has not been connected to the main database for 5 minutes."
+          impact: "If the main server failed now, the standby would be missing recent data."
+          action: "On the standby, check: systemctl status postgresql@16-main and its log. It usually reconnects by itself after a restart."
+      - alert: AskFeedDisconnected
+        expr: zecblock_pg_exporter_up == 1 unless on (host) zecblock_pg_replica_replay_lag_bytes{replica="ask_public_core_v1"}
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Ask analytics feed not connected"
+          summary: "The Ask research database has not been receiving data from the main database for 5 minutes."
+          impact: "Ask research answers go stale and research is marked unavailable."
+          action: "On the analytics server, check that PostgreSQL is running (systemctl status postgresql@16-main) and read the Ask feed runbook in the wiki."
+      - alert: ReplicaLagging
+        # Initial threshold.
+        expr: zecblock_pg_replica_replay_lag_bytes > 1e9
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "A database copy is falling behind"
+          summary: "The {{ $labels.replica }} copy is {{ $value | humanize1024 }}B behind the main database."
+          impact: "Data on that copy is out of date, and the main server keeps extra files until it catches up."
+          action: "Check that copy's server for disk, CPU or network problems."
+      - alert: ReplicationSlotRetainingWAL
+        expr: zecblock_pg_slot_retained_bytes > 20e9
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          title: "Database is keeping too much history"
+          summary: "Replication slot {{ $labels.slot }} is holding {{ $value | humanize1024 }}B of database history because its reader is behind or gone."
+          impact: "If this keeps growing, the main server's disk fills up and everything stops. The source guard disables the slot at 48 GB."
+          action: "Reconnect the reader (for the Ask slot, the analytics server). If it cannot recover, follow the runbook before dropping the slot."

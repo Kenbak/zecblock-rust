@@ -38,7 +38,8 @@ DEFAULT_DIR = '/var/lib/prometheus/node-exporter'
 OUTPUT = 'zecblock_host.prom'
 API_SOURCE = '/run/zecblock-api-mainnet/zecblock_api.prom'
 API_OUTPUT = 'zecblock_api.prom'
-API_MAX_BYTES = 64 * 1024
+# Per-route request and latency series raised this from 64 KiB.
+API_MAX_BYTES = 512 * 1024
 # Exact series the API may publish (explorer server/api/abuse-guards.js), each
 # with the only label it may carry. Anything else rejects the whole file.
 API_SERIES = {
@@ -54,6 +55,12 @@ API_SERIES = {
     'zecblock_api_last_minute_top_network_share': None,
     'zecblock_api_last_minute_service_key_requests': r'key_id="[0-9a-f]{8}"',
     'zecblock_api_metrics_updated_seconds': None,
+    # Per Express route pattern (never a concrete id): explorer abuse-guards.js routePattern().
+    'zecblock_api_route_requests_total': r'route="[A-Za-z0-9_:/.*()-]{1,96}",method="(GET|POST|HEAD|OTHER)",class="[1-5]xx"',
+    'zecblock_api_route_duration_seconds': r'(?!)',
+    'zecblock_api_route_duration_seconds_bucket': r'route="[A-Za-z0-9_:/.*()-]{1,96}",le="([0-9]+(\.[0-9]+)?|\+Inf)"',
+    'zecblock_api_route_duration_seconds_sum': r'route="[A-Za-z0-9_:/.*()-]{1,96}"',
+    'zecblock_api_route_duration_seconds_count': r'route="[A-Za-z0-9_:/.*()-]{1,96}"',
 }
 API_VALUE = r'[0-9]+(\.[0-9]+)?'
 API_COMMENT = re.compile(r'^# (HELP|TYPE) (zecblock_api_[a-z_]+) [A-Za-z0-9 ().,_/-]*$')

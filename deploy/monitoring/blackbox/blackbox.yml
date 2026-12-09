@@ -1,0 +1,28 @@
+# blackbox_exporter modules for public uptime probes from the monitor (FRA1).
+# Ubuntu's prometheus-blackbox-exporter package reads /etc/prometheus/blackbox.yml.
+modules:
+  # A page or API that must answer 200 over valid TLS.
+  http_200:
+    prober: http
+    timeout: 10s
+    http:
+      method: GET
+      valid_status_codes: [200]
+      follow_redirects: true
+      fail_if_not_ssl: true
+      preferred_ip_protocol: ip4
+      headers:
+        User-Agent: "ZecBlock-uptime-probe/1 (private monitor)"
+  # Vercel sites with bot challenge on: a 429 challenge still proves the edge
+  # serves the site; real browsers pass it. The site's API is probed with http_200.
+  http_edge:
+    prober: http
+    timeout: 10s
+    http:
+      method: GET
+      valid_status_codes: [200, 429]
+      follow_redirects: true
+      fail_if_not_ssl: true
+      preferred_ip_protocol: ip4
+      headers:
+        User-Agent: "ZecBlock-uptime-probe/1 (private monitor)"
