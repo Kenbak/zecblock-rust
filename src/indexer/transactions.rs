@@ -358,6 +358,15 @@ impl TransactionParser {
                 .transpose()?
         };
 
+        // ZIP 233 (NU8): the NSM bundle removes `zip233_amount` from
+        // circulation, recorded as a negative NSM value pool delta. Coinbase
+        // transactions may carry one too.
+        let zip233_amount = tx
+            .v7_fields()
+            .map(|fields| i64::from(fields.value_deltas.nsm).checked_neg())
+            .map(|amount| amount.ok_or_else(|| format!("v7 NSM overflow for {}", txid)))
+            .transpose()?;
+
         Ok(Transaction {
             txid,
             block_height,
@@ -383,6 +392,7 @@ impl TransactionParser {
             orchard_anchor,
             ironwood_anchor,
             v7_fee,
+            zip233_amount,
             fee,
             vin,
             vout,
@@ -874,6 +884,8 @@ mod tests {
         // The fee bundle's delta is -500: the stated fee, not one derived from
         // balances, since v7 also carries a ZIP 233 NSM delta.
         assert_eq!(tx.v7_fee, Some(500));
+        // No NSM bundle: a v7 transaction that removes nothing.
+        assert_eq!(tx.zip233_amount, Some(0));
 
         assert_eq!(tx.vin.len(), 2);
         assert_eq!(tx.vin_count, 2);
@@ -918,6 +930,7 @@ mod tests {
         );
         assert_eq!(tx.version, 7);
         assert_eq!(tx.v7_fee, Some(100));
+        assert_eq!(tx.zip233_amount, Some(0));
         assert_eq!(tx.vin.len(), 1);
         assert_eq!(tx.vin[0].txid, "01".repeat(32));
         assert_eq!(tx.vin[0].vout, 0);

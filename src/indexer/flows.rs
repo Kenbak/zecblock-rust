@@ -34,6 +34,7 @@ mod tests {
             orchard_anchor: None,
             ironwood_anchor: None,
             v7_fee: None,
+            zip233_amount: None,
             fee: Some(1000),
             vin: vec![TransparentInput {
                 txid: "prev".to_string(),
@@ -82,6 +83,7 @@ mod tests {
             orchard_anchor: None,
             ironwood_anchor: None,
             v7_fee: None,
+            zip233_amount: None,
             fee: Some(10000),
             vin: vec![],
             vout: vec![],

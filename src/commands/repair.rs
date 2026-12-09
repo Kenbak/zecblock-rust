@@ -923,6 +923,7 @@ mod tests {
             ironwood_anchor: None,
             fee: None,
             v7_fee: None,
+            zip233_amount: None,
             vin,
             vout: Vec::new(),
         };
