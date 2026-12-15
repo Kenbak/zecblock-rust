@@ -25,6 +25,13 @@ groups:
         expr: >
           (zecblock_capture_observer_heartbeat_age_seconds < bool 45)
           * on (network, observer) zecblock_capture_observer_stream_connected
+      - record: zecblock:zakura_end_of_support_days
+        # Zakura halts itself after end_of_support_last_supported_height. Days left
+        # at the measured 25 s Mainnet/Testnet block spacing (2026-12), only where
+        # the node enforces it (Testnet reports enforced=0).
+        expr: >
+          max by (host, network) (end_of_support_remaining_blocks) * 25 / 86400
+          and on (host, network) max by (host, network) (end_of_support_enforced) == 1
 
   - name: zecblock-hosts
     rules:
@@ -107,9 +114,13 @@ groups:
           impact: "Services will start failing very soon once the disk is completely full."
           action: "Act now: delete old logs or backups, or add disk space at the provider."
       - alert: DiskFillsWithin24h
+        # The 6 h trend stays steep for hours after a one-time jump (an upgrade
+        # snapshot, 2026-12-14), so also require the disk to be filling over the
+        # last hour.
         expr: >
           predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs",mountpoint!~"/boot.*|/snap.*"}[6h], 86400) < 0
           and node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.25
+          and deriv(node_filesystem_avail_bytes[1h]) < 0
         for: 1h
         labels: {severity: warning}
         annotations:
@@ -258,16 +269,17 @@ groups:
           impact: "Data from this server is late. On the main server, the site will show older blocks."
           action: "Usually it catches up by itself. If it lasts, check its peers and logs: journalctl -u zakurad."
       - alert: ZakuraTipStalled
-        # ~75 s blocks: no height change in 45 m is ~e^-36 unlikely by chance.
-        # The offset term requires 45 m of history, so a new node does not page at once.
+        # 25 s blocks (measured 2026-12): no height change in 15 m (36 expected)
+        # is ~e^-36 unlikely by chance. The offset term requires 15 m of history,
+        # so a new node does not page at once.
         expr: >
-          delta(zecblock:zakura_tip_height[45m]) <= 0
-          and on (host, network) (zecblock:zakura_tip_height offset 45m)
+          delta(zecblock:zakura_tip_height[15m]) <= 0
+          and on (host, network) (zecblock:zakura_tip_height offset 15m)
         for: 5m
         labels: {severity: critical}
         annotations:
           title: "Zcash node stuck"
-          summary: "This node has not received a new block for 45 minutes (normally one comes every ~75 seconds)."
+          summary: "This node has not received a new block for 15 minutes (normally one comes every ~25 seconds)."
           impact: "The node is stuck. On the main server, the explorer stops showing new blocks."
           action: "Restart the node (systemctl restart zakurad) and watch its logs for errors."
       - alert: ZakuraFewPeers
@@ -279,6 +291,42 @@ groups:
           summary: "This node is connected to only {{ $value }} other nodes (we want at least 8)."
           impact: "With few connections it can fall behind or see blocks later than usual."
           action: "Usually fixes itself. If not, check the firewall allows port 8233 and restart the node."
+      - alert: ZakuraFleetTipStalled
+        # Three or more nodes of one network stuck together means the chain or
+        # our software stopped, not one node: e.g. every node reaching its
+        # end-of-support height at once, or a consensus split after an upgrade.
+        # 10 m without a block (24 expected at 25 s) is ~e^-24 unlikely by chance.
+        expr: >
+          count by (network) (
+            delta(zecblock:zakura_tip_height[10m]) <= 0
+            and on (host, network) (zecblock:zakura_tip_height offset 10m)
+          ) >= 3
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          title: "Several Zcash nodes stuck at once"
+          summary: "{{ $value | printf \"%.0f\" }} of our {{ $labels.network }} nodes have not received a new block for over 10 minutes."
+          impact: "When several nodes stop together, the website stops showing new blocks and observers stop recording. The cause is shared: our node software (end of support, a bug) or the network itself."
+          action: "Check one node's log first (journalctl -u zakurad -n 100): an end-of-support halt or a rejected block names the cause. Compare our height with another explorer to see whether the whole network has stopped."
+      - alert: ZakuraEndOfSupportSoon
+        # One message per network (all nodes run the same release).
+        expr: min by (network) (zecblock:zakura_end_of_support_days) < 10
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          title: "Zcash node software expires soon"
+          summary: "Our {{ $labels.network }} Zakura release stops itself in about {{ $value | printf \"%.1f\" }} days (end-of-support height)."
+          impact: "On that day every node running this release halts at the same block: the explorer, API and observers stop following the chain."
+          action: "Plan the node upgrade now: build or download the next Zakura release, upgrade the standby and one observer first, then the rest."
+      - alert: ZakuraEndOfSupportImminent
+        expr: min by (network) (zecblock:zakura_end_of_support_days) < 3
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          title: "Zcash node software expires in days"
+          summary: "Our {{ $labels.network }} Zakura release stops itself in about {{ $value | printf \"%.1f\" }} days."
+          impact: "Without an upgrade, every node on this release halts at the same block and the explorer stops updating."
+          action: "Upgrade the nodes now (standby first, then observers, then the main server)."
 
   - name: zecblock-capture
     rules:
@@ -302,9 +350,11 @@ groups:
           action: "Check the exporter timer on the main server: systemctl status zecblock-capture-exporter.timer."
       - alert: CaptureObserverHeartbeatStale
         # Collector heartbeats every 15 s; acceptance bound is 45 s. Silence retired observers.
+        # One quiet observer is a warning: nine others keep recording.
+        # CaptureFewHealthyObservers pages when coverage is really at risk.
         expr: zecblock_capture_observer_heartbeat_age_seconds > 45
         for: 2m
-        labels: {severity: critical}
+        labels: {severity: warning}
         annotations:
           title: "Observer went quiet"
           summary: "This observer has not checked in for {{ $value | humanizeDuration }} (it normally checks in every 15 seconds)."
@@ -313,7 +363,7 @@ groups:
       - alert: CaptureObserverStreamDisconnected
         expr: zecblock_capture_observer_stream_connected == 0
         for: 5m
-        labels: {severity: critical}
+        labels: {severity: warning}
         annotations:
           title: "Observer lost its node connection"
           summary: "This observer's live block feed from its node is disconnected."
@@ -328,6 +378,19 @@ groups:
           summary: "None of our observers is working right now."
           impact: "Competing (orphan) blocks are not being recorded at all, so orphan-rate numbers will have a gap."
           action: "Check the main server's database and network first, then the observer collectors."
+      - alert: CaptureFewHealthyObservers
+        # 10 Mainnet observers on 2026-12-15 (3 regional, the primary's node and
+        # 6 partner nodes). Below 3 healthy, orphans seen in one region go unrecorded.
+        expr: >
+          sum by (network) (zecblock:capture_observer_healthy) < 3
+          and sum by (network) (zecblock:capture_observer_healthy) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          title: "Most observers are down"
+          summary: "Only {{ $value | printf \"%.0f\" }} observers are working right now."
+          impact: "Competing (orphan) blocks seen only by the missing observers are not being recorded, so orphan-rate numbers will undercount."
+          action: "Look for a shared cause first: the main server's database or WireGuard, then the individual collectors."
       - alert: CaptureObserverPendingRecords
         # A backlog that is shrinking is a recovery, not a fault: fire only when the
         # pending count has not gone down over 15 minutes (stuck, or growing faster
@@ -372,13 +435,13 @@ groups:
           impact: "It reconnects by itself each time, but while it keeps dropping it may miss competing blocks. Other observers usually cover them."
           action: "For a zecminingpool.com node, ask its operator whether the node is restarting or overloaded. For our own observers, check the node and collector logs."
       - alert: CaptureObserverNoRecentReceipts
-        # initial: ~16 blocks expected in 20 m.
-        expr: zecblock_capture_observer_last_receipt_age_seconds > 1200 and on (network, observer) zecblock_capture_observer_heartbeat_age_seconds < 45
+        # 25 s blocks: ~24 expected in 10 m.
+        expr: zecblock_capture_observer_last_receipt_age_seconds > 600 and on (network, observer) zecblock_capture_observer_heartbeat_age_seconds < 45
         for: 5m
         labels: {severity: warning}
         annotations:
           title: "Observer is not recording blocks"
-          summary: "This observer is running but has not recorded a block for {{ $value | humanizeDuration }} (about 16 are expected in 20 minutes)."
+          summary: "This observer is running but has not recorded a block for {{ $value | humanizeDuration }} (about 24 are expected in 10 minutes)."
           impact: "It is probably stuck and not contributing to orphan tracking."
           action: "Restart its collector and check its node is in sync."
       - alert: CaptureCoverageColumnsMissing
@@ -414,7 +477,8 @@ groups:
           impact: "We cannot confirm this observer is catching every block."
           action: "Restart its collector."
       - alert: CaptureAuditFailing
-        expr: zecblock_capture_observer_audit_ok == 0
+        # A dead observer's last audit result stays 0; HeartbeatStale covers it.
+        expr: zecblock_capture_observer_audit_ok == 0 and on (network, observer) zecblock_capture_observer_heartbeat_age_seconds < 45
         for: 15m
         labels: {severity: warning}
         annotations:
@@ -545,7 +609,7 @@ groups:
           impact: "Part of the website or API may be broken or slow."
           action: "Look at the ops health output on the server for the details: journalctl -u check-ops-health -n 50."
       - alert: OpsCheckDegraded
-        expr: zecblock_ops_check_ok{check=~"backup|wal|replication|replica"} == 0
+        expr: zecblock_ops_check_ok{check=~"backup|wal|replication|replica|near_key"} == 0
         for: 10m
         labels: {severity: warning}
         annotations:
@@ -553,6 +617,26 @@ groups:
           summary: "The {{ $labels.name }} check on this server is failing."
           impact: "The site still works, but a safety net (backups or replication) is not doing its job."
           action: "Look at it today: journalctl -u check-ops-health -n 50 shows the reason."
+      - alert: NearKeyExpiringSoon
+        # Written by check-ops-health.sh on the primary. Its own Telegram reminder
+        # is off since alerts moved here (OPS_HEALTH_TELEGRAM_ALERTS=off).
+        expr: (zecblock_near_key_expiry_timestamp_seconds - time()) / 86400 < 14
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          title: "NEAR Intents key expires soon"
+          summary: "The NEAR Intents API key expires in {{ $value | printf \"%.1f\" }} days."
+          impact: "When it expires, cross-chain swap data stops updating on the website."
+          action: "Make a new key at partners.near-intents.org, put it in NEAR_INTENTS_API_KEY in the API's .env on the main server, then restart zcash-api-mainnet."
+      - alert: NearKeyExpiringImminent
+        expr: (zecblock_near_key_expiry_timestamp_seconds - time()) / 86400 < 3
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          title: "NEAR Intents key expires in days"
+          summary: "The NEAR Intents API key expires in {{ $value | printf \"%.1f\" }} days."
+          impact: "Cross-chain swap data stops updating when it expires."
+          action: "Replace the key now (partners.near-intents.org), update NEAR_INTENTS_API_KEY on the main server and restart zcash-api-mainnet."
       - alert: OpsHealthCheckStale
         expr: time() - zecblock_ops_health_last_run_timestamp_seconds > 1200
         for: 5m
@@ -580,7 +664,10 @@ groups:
           impact: "A scraper or a misbehaving client can slow the API and the website for everyone."
           action: "Check the API journal for the [traffic] summary line (distinct networks, busiest network's share, service keys) to see whether it is one caller, a service key or many addresses."
       - alert: ApiRejectingBusy
-        expr: increase(zecblock_api_rejected_total{reason="busy"}[5m]) > 0
+        # Initial threshold: more than 20 busy answers in 5 minutes, for 5 minutes.
+        # A single 503 during a brief burst is not worth a message.
+        expr: increase(zecblock_api_rejected_total{reason="busy"}[5m]) > 20
+        for: 5m
         labels: {severity: warning}
         annotations:
           title: "API turning requests away"
@@ -654,6 +741,24 @@ groups:
           summary: "Monitoring could not evaluate some of its rules (group {{ $labels.rule_group }})."
           impact: "Some alerts may not fire when they should."
           action: "Check Prometheus logs on the monitoring server: journalctl -u prometheus -n 50."
+      - alert: PrometheusConfigReloadFailed
+        expr: prometheus_config_last_reload_successful == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Monitoring config change not applied"
+          summary: "Prometheus could not load its latest configuration and keeps running the previous one."
+          impact: "New or changed alerts and targets are not active."
+          action: "On the monitor: /opt/zecblock-monitor/prometheus/promtool check config /etc/zecblock-monitor/prometheus/prometheus.yml, fix the error and reload."
+      - alert: AlertmanagerConfigReloadFailed
+        expr: alertmanager_config_last_reload_successful == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Alert routing change not applied"
+          summary: "Alertmanager could not load its latest configuration and keeps running the previous one."
+          impact: "Routing or receiver changes are not active."
+          action: "On the monitor: journalctl -u zecblock-alertmanager -n 50, fix the rendered config and restart the service."
       - alert: AlertmanagerNotificationsFailing
         expr: increase(alertmanager_notifications_failed_total[15m]) > 0
         labels: {severity: critical}
@@ -695,6 +800,17 @@ groups:
           summary: "The {{ $labels.service }} has taken more than 5 seconds to load for 10 minutes (last: {{ $value | humanize }} s)."
           impact: "Pages feel broken to visitors even though they eventually load."
           action: "Look for a traffic spike or a slow database on the server behind it."
+      - alert: PublicServiceDegraded
+        # /health/deep answers 200 when degraded (stale indexer, replica down),
+        # so probe-deep matches the body. Liveness stays with PublicServiceDown.
+        expr: probe_success{job="probe-deep"} == 0 unless on (url) probe_http_status_code{job="probe-deep"} == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "{{ $labels.service }} data is not fresh"
+          summary: "The {{ $labels.service }} answers, but its deep health check has not reported healthy for 10 minutes."
+          impact: "Pages load but may show old blocks or missing data (indexer behind, node down, or database replica down)."
+          action: "Open the API's /health/deep to see which check is not up, then look at that service on the server (indexer, node or replica)."
       - alert: CertificateExpiringSoon
         expr: (probe_ssl_earliest_cert_expiry{job="probe"} - time()) / 86400 < 14
         for: 1h

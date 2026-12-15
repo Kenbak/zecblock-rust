@@ -63,6 +63,42 @@ class Plan:
             os.chmod(dst, mode)
 
 
+GRAFANA_HOST_KEYS = ('domain', 'root_url')
+
+
+def keep_grafana_host_settings(repo_ini, live_ini):
+    """Return repo_ini with [server] domain/root_url taken from live_ini.
+
+    The kit ships localhost values; a monitor served through a private
+    hostname (Tailscale) sets its own. Re-running the installer must not
+    reset them.
+    """
+    def server_values(text):
+        out, section = {}, None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith('['):
+                section = stripped
+            elif section == '[server]' and '=' in stripped and not stripped.startswith(('#', ';')):
+                key, _, value = stripped.partition('=')
+                if key.strip() in GRAFANA_HOST_KEYS:
+                    out[key.strip()] = value.strip()
+        return out
+
+    live = server_values(live_ini)
+    lines, section = [], None
+    for line in repo_ini.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith('['):
+            section = stripped
+        elif section == '[server]' and '=' in stripped and not stripped.startswith(('#', ';')):
+            key = stripped.partition('=')[0].strip()
+            if key in live:
+                line = f'{key} = {live[key]}\n'
+        lines.append(line)
+    return ''.join(lines)
+
+
 def read_versions(path=HERE / 'versions.env'):
     out = {}
     for line in pathlib.Path(path).read_text().splitlines():
@@ -176,7 +212,11 @@ def install_monitor(plan):
         plan.copy(p, ETC / 'grafana/provisioning/dashboards' / p.name)
     for p in sorted((HERE / 'grafana/dashboards').glob('*.json')):
         plan.copy(p, ETC / 'grafana/dashboards' / p.name)
-    plan.copy(HERE / 'grafana/grafana.ini', '/etc/grafana/grafana.ini', 0o640)
+    grafana_ini = (HERE / 'grafana/grafana.ini').read_text()
+    live_ini = pathlib.Path('/etc/grafana/grafana.ini')
+    if live_ini.is_file():
+        grafana_ini = keep_grafana_host_settings(grafana_ini, live_ini.read_text())
+    plan.write('/etc/grafana/grafana.ini', grafana_ini, 0o640)
     plan.run('chgrp', 'grafana', '/etc/grafana/grafana.ini')
 
     units = HERE / 'systemd'

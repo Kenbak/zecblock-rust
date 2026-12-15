@@ -310,6 +310,16 @@ class AlertmanagerRenderTests(unittest.TestCase):
         self.assertIn('url_file: /etc/zecblock-monitor/heartbeat-url', on)
         self.assertNotIn('HEARTBEAT-', on)
 
+    def test_grafana_host_settings_survive_reinstall(self):
+        repo = (ROOT / 'grafana/grafana.ini').read_text()
+        live = repo.replace('domain = localhost', 'domain = monitor.example.ts.net').replace(
+            'root_url = http://localhost:3000/', 'root_url = https://monitor.example.ts.net/')
+        merged = install.keep_grafana_host_settings(repo, live)
+        self.assertIn('domain = monitor.example.ts.net\n', merged)
+        self.assertIn('root_url = https://monitor.example.ts.net/\n', merged)
+        self.assertIn('http_addr = 127.0.0.1\n', merged)
+        self.assertEqual(install.keep_grafana_host_settings(repo, repo), repo)
+
     def test_rejects_bad_values(self):
         for bad in ('', '12a', '1; rm', '-'):
             with self.assertRaises(ValueError):
@@ -414,7 +424,8 @@ class ConsistencyTests(unittest.TestCase):
     # (API traffic, relayed by zecblock-host-textfile) server/api/abuse-guards.js.
     EXTERNAL_METRICS = {'zecblock_ops_check_ok', 'zecblock_ops_health_last_run_timestamp_seconds',
                         'zecblock_api_last_minute_requests', 'zecblock_api_rejected_total',
-                        'zecblock_api_metrics_updated_seconds'}
+                        'zecblock_api_metrics_updated_seconds',
+                        'zecblock_near_key_expiry_timestamp_seconds'}
 
     def exported(self, name):
         if name in self.EXTERNAL_METRICS or name in self.EXPORTER_SOURCES:

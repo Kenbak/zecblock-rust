@@ -168,7 +168,8 @@ Grafana and Prometheus are on loopback. Day-to-day access is Tailscale
 `https://<monitor>.<tailnet>.ts.net`, reachable only from devices signed in
 to that tailnet. It is not a Funnel. UFW allows 443/tcp on `tailscale0` only.
 Grafana's `domain`/`root_url` are set to that name in the live
-`/etc/grafana/grafana.ini`. Fallback: an SSH tunnel,
+`/etc/grafana/grafana.ini`; `install.py monitor` keeps those two values when
+it re-installs the file. Fallback: an SSH tunnel,
 `ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 <monitor>`. Do not expose
 either port publicly.
 
@@ -193,7 +194,9 @@ production data is written by any part of this stack.
 Severities: **critical** (page now, repeat 2 h), **warning** (repeat 12 h),
 **info** (grouped, 24 h). Inhibitions: `HostDown` mutes that host's other
 alerts; `CaptureExporterDown` mutes capture/census alerts for that network;
-`CaptureNoHealthyObserver` mutes per-observer heartbeat/stream pages.
+`CaptureNoHealthyObserver` and `CaptureFewHealthyObservers` mute per-observer
+heartbeat/stream alerts; `ZakuraFleetTipStalled` mutes each node's stall/lag
+alert; the critical end-of-support and NEAR key alerts mute their warnings.
 
 - Hosts: `HostDown`, `HostTextfileStale`/`Missing`/`ScrapeError`,
   `DiskSpaceLow`/`Critical`, `DiskFillsWithin24h`, `MemoryLow`, `OomKill`.
@@ -206,7 +209,7 @@ alerts; `CaptureExporterDown` mutes capture/census alerts for that network;
   `WantedBy=`/`Before=prometheus-node-exporter.service`, so a reboot does not
   replay the pre-reboot marker (the file lives on disk, not in `/run`).
 - API traffic: `ApiTrafficSpike` (> 6,000 outside requests in the last
-  minute for 2 min), `ApiRejectingBusy` (any 503 busy in 5 min),
+  minute for 2 min), `ApiRejectingBusy` (> 20 busy 503s in 5 min, for 5 min),
   `ApiTrafficMetricsStale`, `ApiTrafficMetricsRejected` (warnings) and
   `ApiRateLimitingHeavy` (> 1,000 429s in 10 min, info). The explorer API
   writes its counters to `/run/zecblock-api-mainnet/zecblock_api.prom` (explorer
@@ -218,15 +221,27 @@ alerts; `CaptureExporterDown` mutes capture/census alerts for that network;
 - Clock: `ClockOffsetHigh` (|offset| > 10 ms, the observer gate),
   `ClockUnsynchronised`, `ChronyDown`, `KernelClockUnsynchronised`.
 - Zakura: `ZakuraMetricsDown`, `ZakuraTipBehind` (> 3 blocks), `ZakuraTipStalled`
-  (45 m), `ZakuraFewPeers` (< 8).
+  (15 m at 25 s blocks), `ZakuraFewPeers` (< 8), `ZakuraFleetTipStalled` (3 or
+  more nodes of one network with no new block for 10 m, critical), and
+  `ZakuraEndOfSupportSoon`/`Imminent` (< 10 days warning, < 3 days critical,
+  one per network). Days left = `end_of_support_remaining_blocks` × 25 s, only
+  where `end_of_support_enforced` is 1 (Testnet reports 0).
 - Capture: `CaptureExporterDown`, `CaptureObserverHeartbeatStale` (> 45 s,
-  the acceptance bound), `CaptureObserverStreamDisconnected`,
-  `CaptureNoHealthyObserver`, pending/journal/gaps/receipts, 042 coverage and
-  audit alerts, `CaptureCanonicalBlocksMissing` (critical).
+  the acceptance bound) and `CaptureObserverStreamDisconnected` (warnings: one
+  observer of ten), `CaptureFewHealthyObservers` (< 3 healthy, critical),
+  `CaptureNoHealthyObserver`, pending/journal/gaps/receipts (> 10 m without a
+  block), 042 coverage and audit alerts (`CaptureAuditFailing` only while the
+  observer's heartbeat is fresh), `CaptureCanonicalBlocksMissing` (critical).
   Silence a retired observer's row: its heartbeat stays old forever.
 - Census: `CensusGossipStale` (> 20 m per source), `CensusGossipTruncated`,
   `CensusSnapshotStale`/`Missing` (v3).
-- Monitor: `Watchdog`, `PrometheusRuleFailures`, `AlertmanagerNotificationsFailing`.
+- Monitor: `Watchdog`, `PrometheusRuleFailures`, `PrometheusConfigReloadFailed`,
+  `AlertmanagerConfigReloadFailed`, `AlertmanagerNotificationsFailing`. A dead
+  monitor or Alertmanager can only be noticed from outside: create
+  `heartbeat-url` (see Secrets) so Watchdog reaches the dead-man service.
+- NEAR Intents key (primary, from `check-ops-health.sh`): `NearKeyExpiringSoon`
+  (< 14 days, warning), `NearKeyExpiringImminent` (< 3 days, critical); an
+  expired or rejected key fails the `near_key` ops check (`OpsCheckDegraded`).
 - Indexer: `IndexerUnhealthy` (critical), `IndexerHealthCheckStale`, and
   `IndexerHealthCheckMissing` (a `mainnet-primary` or `testnet` host with no
   indexer health metrics for 30 m). Testnet runs the same
@@ -254,6 +269,12 @@ the public internet (`blackbox/blackbox.yml`). Each target carries `service`,
   fires after more than 5 s for 10 min (an initial threshold),
   `CertificateExpiringSoon` below 14 days, and `UptimeProbesDown` if the
   exporter stops.
+- Data freshness: `prometheus/targets/probes-deep.yml` (job `probe-deep`,
+  module `http_deep`) loads each API's `/health/deep` and requires
+  `"status":"healthy"` in the body, because a degraded API (stale indexer,
+  node or replica down) still answers 200. `PublicServiceDegraded` warns after
+  10 min; an unreachable API is left to `PublicServiceDown`. Crosslink joins
+  after its node returns. These probes are not on the uptime dashboard.
 - Dashboard: Grafana "Public uptime" (`zecblock-public-uptime`).
 
 ## PostgreSQL health (primary)

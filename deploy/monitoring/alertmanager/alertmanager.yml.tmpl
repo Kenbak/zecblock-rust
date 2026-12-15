@@ -52,8 +52,12 @@ inhibit_rules:
     target_matchers: [alertname =~ "Capture.+|Census.+", alertname != "CaptureExporterDown"]
     equal: [network]
   # Fleet-wide no-healthy-observer supersedes per-observer heartbeat/stream pages.
-  - source_matchers: [alertname = "CaptureNoHealthyObserver"]
+  - source_matchers: [alertname =~ "CaptureNoHealthyObserver|CaptureFewHealthyObservers"]
     target_matchers: [alertname =~ "CaptureObserver(HeartbeatStale|StreamDisconnected)"]
+    equal: [network]
+  # Several nodes stuck together explains each node's own stall/lag alert.
+  - source_matchers: [alertname = "ZakuraFleetTipStalled"]
+    target_matchers: [alertname =~ "ZakuraTip(Stalled|Behind)"]
     equal: [network]
   # Critical variants supersede their warning twins.
   - source_matchers: [alertname = "DiskSpaceCritical"]
@@ -62,6 +66,11 @@ inhibit_rules:
   - source_matchers: [alertname = "CaptureObserverJournalNearlyFull"]
     target_matchers: [alertname = "CaptureObserverJournalFilling"]
     equal: [network, observer]
+  - source_matchers: [alertname = "ZakuraEndOfSupportImminent"]
+    target_matchers: [alertname = "ZakuraEndOfSupportSoon"]
+    equal: [network]
+  - source_matchers: [alertname = "NearKeyExpiringImminent"]
+    target_matchers: [alertname = "NearKeyExpiringSoon"]
 
 receivers:
   - name: blackhole
