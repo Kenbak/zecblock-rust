@@ -70,6 +70,22 @@ scrape_configs:
         target_label: url
       - target_label: __address__
         replacement: 127.0.0.1:9115
+  # Data-freshness probes of each API's /health/deep (same exporter).
+  - job_name: probe-deep
+    metrics_path: /probe
+    scrape_interval: 30s
+    scrape_timeout: 15s
+    file_sd_configs:
+      - files: ['/etc/zecblock-monitor/prometheus/targets/probes-deep.yml']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [module]
+        target_label: __param_module
+      - source_labels: [__param_target]
+        target_label: url
+      - target_label: __address__
+        replacement: 127.0.0.1:9115
   - job_name: blackbox
     static_configs:
       - targets: ['127.0.0.1:9115']

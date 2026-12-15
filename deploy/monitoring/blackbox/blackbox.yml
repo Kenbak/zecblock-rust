@@ -13,6 +13,19 @@ modules:
       preferred_ip_protocol: ip4
       headers:
         User-Agent: "ZecBlock-uptime-probe/1 (private monitor)"
+  # /health/deep: answers 200 when degraded too, so the body must say healthy.
+  http_deep:
+    prober: http
+    timeout: 10s
+    http:
+      method: GET
+      valid_status_codes: [200]
+      follow_redirects: false
+      fail_if_not_ssl: true
+      fail_if_body_not_matches_regexp: ['"status":"healthy"']
+      preferred_ip_protocol: ip4
+      headers:
+        User-Agent: "ZecBlock-uptime-probe/1 (private monitor)"
   # Vercel sites with bot challenge on: a 429 challenge still proves the edge
   # serves the site; real browsers pass it. The site's API is probed with http_200.
   http_edge:

@@ -177,7 +177,7 @@ tests:
       - eval_time: 5m
         alertname: CaptureObserverHeartbeatStale
         exp_alerts:
-          - exp_labels: {severity: critical, instance: "10.77.0.1:9100", host: primary, network: mainnet, observer: local-node}
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary, network: mainnet, observer: local-node}
             exp_annotations:
               action: "Check its collector: systemctl status cipherscan-orphan-collector (or the remote collector for partner nodes)."
               impact: "Competing blocks it would have seen are not being recorded. The other observers keep working."
@@ -251,7 +251,7 @@ tests:
             exp_annotations:
               action: "Restart the node (systemctl restart zakurad) and watch its logs for errors."
               impact: "The node is stuck. On the main server, the explorer stops showing new blocks."
-              summary: "This node has not received a new block for 45 minutes (normally one comes every ~75 seconds)."
+              summary: "This node has not received a new block for 15 minutes (normally one comes every ~25 seconds)."
               title: "Zcash node stuck"
 
   - name: census gossip freshness per source
@@ -499,20 +499,23 @@ tests:
     interval: 1m
     input_series:
       - series: 'zecblock_api_rejected_total{instance="10.77.0.1:9100",host="primary",reason="busy"}'
-        values: '0 0 0 4 9 9 9 9 9 9 9 9 9 9 9'
+        values: '0 0 0 0+30x12'
       - series: 'zecblock_api_metrics_updated_seconds{instance="10.77.0.1:9100",host="primary"}'
         values: '0x15'
     alert_rule_test:
       - eval_time: 2m
         alertname: ApiRejectingBusy
         exp_alerts: []
-      - eval_time: 5m
+      - eval_time: 7m
+        alertname: ApiRejectingBusy
+        exp_alerts: []
+      - eval_time: 14m
         alertname: ApiRejectingBusy
         exp_alerts:
           - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary, reason: busy}
             exp_annotations:
               title: "API turning requests away"
-              summary: "The API hit its limit of simultaneous requests and answered 9 requests with 'busy' in 5 minutes."
+              summary: "The API hit its limit of simultaneous requests and answered 150 requests with 'busy' in 5 minutes."
               impact: "Some visitors and API users are getting errors while the API is overloaded."
               action: "Look for a traffic spike or a slow database. If traffic is legitimate, raise API_MAX_IN_FLIGHT."
       - eval_time: 3m
@@ -585,4 +588,213 @@ tests:
               action: "On the analytics server, check that PostgreSQL is running (systemctl status postgresql@16-main) and read the Ask feed runbook in the wiki."
       - eval_time: 7m
         alertname: StandbyDisconnected
+        exp_alerts: []
+
+  # 2026-12: one short burst of 503s (a handful of busy answers) sent a
+  # message every time. Only a sustained count alerts now.
+  - name: a short burst of busy answers stays quiet
+    interval: 1m
+    input_series:
+      - series: 'zecblock_api_rejected_total{instance="10.77.0.1:9100",host="primary",reason="busy"}'
+        values: '0 0 0 4 9 9 9 9 9 9 9 9 9 9 9'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ApiRejectingBusy
+        exp_alerts: []
+
+  # Zakura 1.10.0 halts at 3,728,739 (about 2026-12-29) on every Mainnet node at
+  # once. One message per network; Testnet (enforced=0) never alerts.
+  - name: end of support warns at 10 days, pages at 3, ignores unenforced testnet
+    interval: 1m
+    input_series:
+      - series: 'end_of_support_remaining_blocks{job="zakura",instance="10.77.0.1:9999",host="primary",network="mainnet"}'
+        values: '20736x60'
+      - series: 'end_of_support_enforced{job="zakura",instance="10.77.0.1:9999",host="primary",network="mainnet"}'
+        values: '1x60'
+      - series: 'end_of_support_remaining_blocks{job="zakura",instance="10.77.0.2:9999",host="do-nyc3",network="mainnet"}'
+        values: '20800x60'
+      - series: 'end_of_support_enforced{job="zakura",instance="10.77.0.2:9999",host="do-nyc3",network="mainnet"}'
+        values: '1x60'
+      - series: 'end_of_support_remaining_blocks{job="zakura",instance="10.77.0.21:9999",host="testnet",network="testnet"}'
+        values: '100x60'
+      - series: 'end_of_support_enforced{job="zakura",instance="10.77.0.21:9999",host="testnet",network="testnet"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ZakuraEndOfSupportSoon
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ZakuraEndOfSupportSoon
+        exp_alerts:
+          - exp_labels: {severity: warning, network: mainnet}
+            exp_annotations:
+              title: "Zcash node software expires soon"
+              summary: "Our mainnet Zakura release stops itself in about 6.0 days (end-of-support height)."
+              impact: "On that day every node running this release halts at the same block: the explorer, API and observers stop following the chain."
+              action: "Plan the node upgrade now: build or download the next Zakura release, upgrade the standby and one observer first, then the rest."
+      - eval_time: 40m
+        alertname: ZakuraEndOfSupportImminent
+        exp_alerts: []
+
+  - name: end of support pages inside 3 days
+    interval: 1m
+    input_series:
+      - series: 'end_of_support_remaining_blocks{job="zakura",instance="10.77.0.1:9999",host="primary",network="mainnet"}'
+        values: '8640x30'
+      - series: 'end_of_support_enforced{job="zakura",instance="10.77.0.1:9999",host="primary",network="mainnet"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ZakuraEndOfSupportImminent
+        exp_alerts:
+          - exp_labels: {severity: critical, network: mainnet}
+            exp_annotations:
+              title: "Zcash node software expires in days"
+              summary: "Our mainnet Zakura release stops itself in about 2.5 days."
+              impact: "Without an upgrade, every node on this release halts at the same block and the explorer stops updating."
+              action: "Upgrade the nodes now (standby first, then observers, then the main server)."
+
+  - name: three nodes stuck together page as one fleet stall
+    interval: 1m
+    input_series:
+      - series: 'state_full_verifier_committed_block_height{job="zakura",instance="10.77.0.1:9999",host="primary",network="mainnet"}'
+        values: '3728739x30'
+      - series: 'state_full_verifier_committed_block_height{job="zakura",instance="10.77.0.2:9999",host="do-nyc3",network="mainnet"}'
+        values: '3728739x30'
+      - series: 'state_full_verifier_committed_block_height{job="zakura",instance="10.77.0.3:9999",host="do-sgp1",network="mainnet"}'
+        values: '3728739x30'
+      - series: 'state_full_verifier_committed_block_height{job="zakura",instance="10.77.0.21:9999",host="testnet",network="testnet"}'
+        values: '4748801+1x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ZakuraFleetTipStalled
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: ZakuraFleetTipStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, network: mainnet}
+            exp_annotations:
+              title: "Several Zcash nodes stuck at once"
+              summary: "3 of our mainnet nodes have not received a new block for over 10 minutes."
+              impact: "When several nodes stop together, the website stops showing new blocks and observers stop recording. The cause is shared: our node software (end of support, a bug) or the network itself."
+              action: "Check one node's log first (journalctl -u zakurad -n 100): an end-of-support halt or a rejected block names the cause. Compare our height with another explorer to see whether the whole network has stopped."
+
+  - name: few healthy observers page; an audit from a dead observer does not
+    interval: 1m
+    input_series:
+      - series: 'zecblock_capture_observer_heartbeat_age_seconds{instance="10.77.0.1:9100",host="primary",network="mainnet",observer="do-nyc3"}'
+        values: '5x15'
+      - series: 'zecblock_capture_observer_stream_connected{instance="10.77.0.1:9100",host="primary",network="mainnet",observer="do-nyc3"}'
+        values: '1x15'
+      - series: 'zecblock_capture_observer_heartbeat_age_seconds{instance="10.77.0.1:9100",host="primary",network="mainnet",observer="do-sgp1"}'
+        values: '300x15'
+      - series: 'zecblock_capture_observer_stream_connected{instance="10.77.0.1:9100",host="primary",network="mainnet",observer="do-sgp1"}'
+        values: '1x15'
+      - series: 'zecblock_capture_observer_heartbeat_age_seconds{instance="10.77.0.1:9100",host="primary",network="mainnet",observer="do-syd1"}'
+        values: '5x15'
+      - series: 'zecblock_capture_observer_stream_connected{instance="10.77.0.1:9100",host="primary",network="mainnet",observer="do-syd1"}'
+        values: '0x15'
+      - series: 'zecblock_capture_observer_audit_ok{instance="10.77.0.1:9100",host="primary",network="mainnet",observer="do-sgp1"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CaptureFewHealthyObservers
+        exp_alerts:
+          - exp_labels: {severity: critical, network: mainnet}
+            exp_annotations:
+              title: "Most observers are down"
+              summary: "Only 1 observers are working right now."
+              impact: "Competing (orphan) blocks seen only by the missing observers are not being recorded, so orphan-rate numbers will undercount."
+              action: "Look for a shared cause first: the main server's database or WireGuard, then the individual collectors."
+      - eval_time: 20m
+        alertname: CaptureAuditFailing
+        exp_alerts: []
+
+  - name: NEAR key warns two weeks ahead
+    interval: 1m
+    input_series:
+      - series: 'zecblock_near_key_expiry_timestamp_seconds{instance="10.77.0.1:9100",host="primary"}'
+        values: '864000x150'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: NearKeyExpiringSoon
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary}
+            exp_annotations:
+              title: "NEAR Intents key expires soon"
+              summary: "The NEAR Intents API key expires in 9.9 days."
+              impact: "When it expires, cross-chain swap data stops updating on the website."
+              action: "Make a new key at partners.near-intents.org, put it in NEAR_INTENTS_API_KEY in the API's .env on the main server, then restart zcash-api-mainnet."
+      - eval_time: 2h
+        alertname: NearKeyExpiringImminent
+        exp_alerts: []
+
+  - name: deep health reports degraded data; an unreachable API is left to PublicServiceDown
+    interval: 30s
+    input_series:
+      - series: 'probe_success{job="probe-deep",url="https://api.zecblock.com/health/deep",service="API",network="mainnet",kind="deep"}'
+        values: '1 0x30'
+      - series: 'probe_http_status_code{job="probe-deep",url="https://api.zecblock.com/health/deep",service="API",network="mainnet",kind="deep"}'
+        values: '200x30'
+      - series: 'probe_success{job="probe-deep",url="https://api.testnet.zecblock.com/health/deep",service="Testnet API",network="testnet",kind="deep"}'
+        values: '1 0x30'
+      - series: 'probe_http_status_code{job="probe-deep",url="https://api.testnet.zecblock.com/health/deep",service="Testnet API",network="testnet",kind="deep"}'
+        values: '200 0x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PublicServiceDegraded
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: PublicServiceDegraded
+        exp_alerts:
+          - exp_labels: {severity: warning, job: probe-deep, url: "https://api.zecblock.com/health/deep", service: API, network: mainnet, kind: deep}
+            exp_annotations:
+              title: "API data is not fresh"
+              summary: "The API answers, but its deep health check has not reported healthy for 10 minutes."
+              impact: "Pages load but may show old blocks or missing data (indexer behind, node down, or database replica down)."
+              action: "Open the API's /health/deep to see which check is not up, then look at that service on the server (indexer, node or replica)."
+
+  # 2026-12-14: an upgrade snapshot took a one-time bite out of the disk and the
+  # 6 h trend kept this alert firing for hours after the disk stopped changing.
+  - name: disk trend alerts only while the disk is still filling
+    interval: 2m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{instance="10.77.0.20:9100",host="standby",mountpoint="/",fstype="ext4"}'
+        values: '30x90 20x90'
+      - series: 'node_filesystem_size_bytes{instance="10.77.0.20:9100",host="standby",mountpoint="/",fstype="ext4"}'
+        values: '100x180'
+      - series: 'node_filesystem_avail_bytes{instance="10.77.0.21:9100",host="testnet",mountpoint="/",fstype="ext4"}'
+        values: '24-0.1x180'
+      - series: 'node_filesystem_size_bytes{instance="10.77.0.21:9100",host="testnet",mountpoint="/",fstype="ext4"}'
+        values: '100x180'
+    alert_rule_test:
+      - eval_time: 5h
+        alertname: DiskFillsWithin24h
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.21:9100", host: testnet, mountpoint: "/", fstype: ext4}
+            exp_annotations:
+              title: "Disk will be full within a day"
+              summary: "At the current rate, / will run out of space in less than 24 hours."
+              impact: "When it fills up, services on this server will stop writing data."
+              action: "Find what is growing (du -sh /var/* | sort -h) and clean it up or add space today."
+
+  - name: monitor config reload failures warn
+    interval: 1m
+    input_series:
+      - series: 'prometheus_config_last_reload_successful{job="prometheus",instance="127.0.0.1:9090",host="monitor"}'
+        values: '1 0x10'
+      - series: 'alertmanager_config_last_reload_successful{job="alertmanager",instance="127.0.0.1:9093",host="monitor"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: PrometheusConfigReloadFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prometheus, instance: "127.0.0.1:9090", host: monitor}
+            exp_annotations:
+              title: "Monitoring config change not applied"
+              summary: "Prometheus could not load its latest configuration and keeps running the previous one."
+              impact: "New or changed alerts and targets are not active."
+              action: "On the monitor: /opt/zecblock-monitor/prometheus/promtool check config /etc/zecblock-monitor/prometheus/prometheus.yml, fix the error and reload."
+      - eval_time: 8m
+        alertname: AlertmanagerConfigReloadFailed
         exp_alerts: []

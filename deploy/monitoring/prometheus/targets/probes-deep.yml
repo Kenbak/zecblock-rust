@@ -1,0 +1,12 @@
+# Data-freshness probes: each API's /health/deep (indexer, node, database,
+# replica), checked every 30 s by blackbox_exporter's http_deep module.
+# Kept apart from probes.yml so the public uptime dashboard and the liveness
+# alerts (PublicServiceDown*) are unchanged. Alert: PublicServiceDegraded.
+# Crosslink is added after its node returns (v21 upgrade): its deep check
+# reports the node down until then.
+- targets: ['https://api.zecblock.com/health/deep']
+  labels: {service: "API", network: mainnet, kind: deep, module: http_deep}
+- targets: ['https://api.testnet.zecblock.com/health/deep']
+  labels: {service: "Testnet API", network: testnet, kind: deep, module: http_deep}
+- targets: ['https://api.bonsai-testnet.zecblock.com/health/deep']
+  labels: {service: "Bonsai API", network: bonsai-testnet, kind: deep, module: http_deep}
