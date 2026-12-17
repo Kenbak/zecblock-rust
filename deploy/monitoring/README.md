@@ -17,6 +17,8 @@ this stack has run for at least a week with tuned thresholds.
 | CVE-2026-98432 stopgap: `table ip cve_2026_98432` present, drop counter (packets/bytes), `net.mptcp.enabled` | `nft -j list table`, `/proc/sys` | `zecblock-host-textfile.py` (root, 1/min) |
 | Pending reboot, running vs newest installed kernel | `/run/reboot-required[.pkgs]`, `/boot/vmlinuz-*` | same |
 | chrony offset, stratum, sync, root delay/dispersion | `chronyc -c -n tracking` | same |
+| `cipherscan-indexer` build per unit: SHA-256 prefix, path, subcommand, network, mtime, running | `systemctl list-units`/`show` (`cipherscan-*`, ExecStart argv through `flock`), the binary (hash cached by inode/size/mtime) | same |
+| Blocks a collector saved as `<hash>.undecoded` (build cannot decode them), per journal | `/var/lib/cipherscan-orphan-collector`, `/var/lib/cipherscan-remote-collector/*` | same |
 | Zakura tip height, peers, lag vs best fleet node | Zakura `[metrics]` endpoint (**unverified**, below) | each node, `wg-ip:9999` |
 | Orphan-collector observers: heartbeat age, `stream_connected`, `pending_records`, gaps, journal fill, last receipt | `block_capture_observers`, `block_capture_receipts` (035) | `zecblock-capture-exporter.py` on the primary |
 | Migration 042 coverage: `coverage_since`, `unobserved_ms`, outage, audit age/status, fork tips/blocks, canonical checked/missing, open/24 h audit misses | `block_capture_observers` (042 columns), `block_capture_audit_misses` | same |
@@ -233,6 +235,23 @@ alert; the critical end-of-support and NEAR key alerts mute their warnings.
   block), 042 coverage and audit alerts (`CaptureAuditFailing` only while the
   observer's heartbeat is fresh), `CaptureCanonicalBlocksMissing` (critical).
   Silence a retired observer's row: its heartbeat stays old forever.
+  `CaptureUndecodableBlocks` (critical, > 0 for 2 m, per journal): a collector
+  saved blocks its build cannot parse, usually because a network upgrade
+  activated. They stay on disk and are decoded again when the collector starts
+  on a build that understands them.
+- Indexer build: `IndexerArtifactDrift` (warning, 30 m): a running unit whose
+  `cipherscan-indexer` build differs from the running live indexer of its
+  network, while that network has more than one build. Networks are compared
+  separately; stopped units (the passive standby) do not count. Fix with
+  `deploy/deploy-indexer-artifact.py --artifact <file> --sha256 <hex>` on that
+  host (`--dry-run` first); it never writes the live indexer's versioned
+  `/root/cipherscan-rust-main-*` directory. `IndexerArtifactUnreadable`
+  (warning, 30 m): units could not be listed or a binary could not be read.
+  The network label follows the indexer's own rule (`NETWORK` from the unit's
+  environment files or its WorkingDirectory `.env`, else `testnet` in the unit
+  name); only `NETWORK` and `ZEBRA_STATE_PATH` are read, and neither is exported.
+  No metric gives the next upgrade's activation height, so there is no
+  critical "drift near an upgrade" variant.
 - Census: `CensusGossipStale` (> 20 m per source), `CensusGossipTruncated`,
   `CensusSnapshotStale`/`Missing` (v3).
 - Monitor: `Watchdog`, `PrometheusRuleFailures`, `PrometheusConfigReloadFailed`,

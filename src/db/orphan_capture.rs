@@ -33,6 +33,21 @@ const MAGIC: &[u8; 8] = b"CSCAP001";
 const MAX_RECENT_HASHES: usize = 512;
 /// How far below the best tip resume hints search the main chain.
 const RESUME_HINT_WINDOW: u64 = 120;
+/// Zakura's per-subscriber listener buffer is `2 * MAX_BLOCK_REORG_HEIGHT`
+/// (200) blocks, and the node drops a subscription whose buffer is full before
+/// it sends anything (`slow consumer ... buffer filled`). A first replay must
+/// stay well under it, with room for blocks that arrive meanwhile.
+const FIRST_REPLAY_BUDGET: u64 = 150;
+/// Prefix of `decode` errors that mean "this build cannot parse the block"
+/// (typically a network upgrade the build predates), as opposed to a bad payload.
+const UNDECODABLE: &str = "capture block decoding failed";
+const UNDECODED_MAGIC: &[u8; 8] = b"CSUND001";
+const UNDECODED_EXTENSION: &str = "undecoded";
+/// Undecodable receipts kept for re-decoding after an upgrade (~25 s blocks:
+/// over seven hours of one chain, plus forks), also bounded by the byte budget.
+const MAX_UNDECODED: usize = 1024;
+/// A planned reconnect after a catch-up replay, not a fault: no gap is recorded.
+const PLANNED_RECONNECT: &str = "capture catch-up complete; reconnecting for fork branches";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -65,8 +80,12 @@ fn decode(
         return Err("invalid capture payload bounds".into());
     }
     let mut reader = std::io::Cursor::new(message.data.as_slice());
-    let block =
-        Block::zcash_deserialize(&mut reader).map_err(|_| "capture block decoding failed")?;
+    let block = Block::zcash_deserialize(&mut reader).map_err(|error| {
+        // Keep the parser's reason (e.g. an unknown transaction version after a
+        // network upgrade); it describes public block bytes, never secrets.
+        let reason: String = error.to_string().chars().take(200).collect();
+        format!("{UNDECODABLE}: {reason}")
+    })?;
     if reader.position() != message.data.len() as u64
         || block.hash().to_string() != hex::encode(&message.hash)
     {
@@ -145,6 +164,42 @@ struct Journal {
     records: HashMap<String, Evidence>,
     bytes: u64,
     max_bytes: u64,
+    /// Receipts this build could not parse, kept as `<hash>.undecoded` files so a
+    /// later build recovers them with their original receive time.
+    undecoded: usize,
+    undecoded_bytes: u64,
+}
+
+/// Receive-side facts of a block this build could not parse.
+#[derive(Serialize, Deserialize)]
+struct UndecodedReceipt {
+    hash: String,
+    received_at_ms: u64,
+    receipt_session: Option<String>,
+    receipt_order: Option<u64>,
+    raw_bytes: usize,
+}
+
+/// Reads one `.undecoded` file: its receipt facts and raw block bytes.
+fn read_undecoded(path: &Path) -> Result<(UndecodedReceipt, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|_| "capture undecoded read failed")?;
+    if bytes.len() < 12 || &bytes[..8] != UNDECODED_MAGIC {
+        return Err("capture undecoded header corrupt".into());
+    }
+    let meta_len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if meta_len > MAX_META_BYTES || bytes.len() < 12 + meta_len {
+        return Err("capture undecoded metadata truncated".into());
+    }
+    let receipt: UndecodedReceipt = serde_json::from_slice(&bytes[12..12 + meta_len])
+        .map_err(|_| "capture undecoded metadata corrupt")?;
+    let raw = bytes[12 + meta_len..].to_vec();
+    if raw.len() != receipt.raw_bytes
+        || raw.len() > MAX_BLOCK_BYTES as usize
+        || path.file_stem().and_then(|s| s.to_str()) != Some(receipt.hash.as_str())
+    {
+        return Err("capture undecoded identity/size mismatch".into());
+    }
+    Ok((receipt, raw))
 }
 
 /// Parent hash of a block still pending in the journal, from its metadata only.
@@ -324,6 +379,8 @@ impl Journal {
             records,
             bytes,
             max_bytes,
+            undecoded: 0,
+            undecoded_bytes: 0,
         };
         // Files may have committed before a crash prevented checkpoint persistence.
         let recovered: Vec<_> = journal.records.values().cloned().collect();
@@ -331,8 +388,132 @@ impl Journal {
             journal.advance_head(&evidence);
         }
         journal.compact_resume_heads();
+        journal.recover_undecoded()?;
         journal.gap("startup: historical and interrupted collection coverage unverified")?;
         Ok(journal)
+    }
+
+    /// Re-decodes receipts an earlier build could not parse. Each one this build
+    /// reads becomes ordinary evidence with its original receive time; the rest
+    /// stay on disk for the next build.
+    fn recover_undecoded(&mut self) -> Result<(), String> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(&self.directory).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().is_some_and(|e| e == UNDECODED_EXTENSION) {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        let (mut recovered, mut remaining) = (0, 0);
+        for path in paths {
+            let (receipt, raw) = match read_undecoded(&path) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    // Keep it for inspection; it is not trusted evidence.
+                    tracing::error!(%error, path = %path.display(), "unreadable undecoded capture kept");
+                    remaining += 1;
+                    self.undecoded_bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    continue;
+                }
+            };
+            let message = super::grpc::proto::BlockAndHash {
+                hash: hex::decode(&receipt.hash).map_err(|_| "capture undecoded hash invalid")?,
+                data: raw,
+                receipt_order: receipt.receipt_order,
+            };
+            match decode(
+                &message,
+                receipt.received_at_ms,
+                receipt.receipt_session.clone(),
+            ) {
+                Ok(evidence) => match self.store(evidence, &message.data) {
+                    Ok(_) => {
+                        std::fs::remove_file(&path)
+                            .map_err(|_| "capture undecoded acknowledgement failed")?;
+                        recovered += 1;
+                    }
+                    Err(error) => {
+                        // Journal full: keep the receipt for the next start.
+                        tracing::error!(%error, "undecoded capture kept; journal cannot take it yet");
+                        remaining += 1;
+                        self.undecoded_bytes += (12 + message.data.len()) as u64;
+                    }
+                },
+                Err(_) => {
+                    remaining += 1;
+                    self.undecoded_bytes += (12 + message.data.len()) as u64;
+                }
+            }
+        }
+        self.undecoded = remaining;
+        if recovered > 0 || remaining > 0 {
+            tracing::warn!(
+                recovered,
+                remaining,
+                "undecodable captures re-examined; recovered ones keep their original receive time"
+            );
+        }
+        Ok(())
+    }
+
+    /// Keeps a block this build cannot parse, with its receive time, instead of
+    /// dropping the subscription. Returns false when it was already kept or the
+    /// bounded quarantine is full (that loss is recorded as a gap).
+    fn quarantine(
+        &mut self,
+        message: &super::grpc::proto::BlockAndHash,
+        received_at_ms: u64,
+        receipt_session: Option<String>,
+        reason: &str,
+    ) -> Result<bool, String> {
+        if message.hash.len() != 32
+            || message.data.is_empty()
+            || message.data.len() > MAX_BLOCK_BYTES as usize
+        {
+            return Err("invalid capture payload bounds".into());
+        }
+        let hash = hex::encode(&message.hash);
+        let path = self.directory.join(format!("{hash}.{UNDECODED_EXTENSION}"));
+        if path.exists() || self.has_captured(&hash) {
+            return Ok(false);
+        }
+        let receipt = UndecodedReceipt {
+            hash: hash.clone(),
+            received_at_ms,
+            receipt_session,
+            receipt_order: message.receipt_order,
+            raw_bytes: message.data.len(),
+        };
+        let metadata = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
+        if metadata.len() > MAX_META_BYTES {
+            return Err("capture metadata too large".into());
+        }
+        let size = 12 + metadata.len() as u64 + message.data.len() as u64;
+        if self.undecoded >= MAX_UNDECODED
+            || self.bytes + self.undecoded_bytes + size > self.max_bytes
+        {
+            self.gap(&format!(
+                "undecodable block dropped, quarantine full: {reason}"
+            ))?;
+            return Ok(false);
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        bytes.extend_from_slice(UNDECODED_MAGIC);
+        bytes.extend_from_slice(&(metadata.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&metadata);
+        bytes.extend_from_slice(&message.data);
+        atomic_write(&path, &bytes)?;
+        self.undecoded += 1;
+        self.undecoded_bytes += size;
+        tracing::error!(
+            %hash,
+            %reason,
+            kept = self.undecoded,
+            "block this build cannot parse kept for re-decoding; deploy a build that supports it"
+        );
+        self.gap(&format!("undecodable block kept for re-decoding: {reason}"))?;
+        Ok(true)
     }
 
     fn save_health(&mut self) -> Result<(), String> {
@@ -476,6 +657,18 @@ fn remember_recent(recent: &mut Vec<String>, hash: &str) {
     }
 }
 
+/// Resume hints for one subscription, and whether it is a bounded catch-up.
+#[derive(Debug, PartialEq)]
+struct ResumePlan {
+    hints: Vec<String>,
+    /// Set when nothing on the active chain was captured within the window:
+    /// this subscription replays only the active chain (from at most
+    /// `FIRST_REPLAY_BUDGET` blocks back) and holds back fork branches. Once
+    /// this active tip is journaled the collector reconnects, and normal hints
+    /// then fetch just the fork branches.
+    catch_up_tip: Option<String>,
+}
+
 /// Picks at most one resume hint per node chain so the node resends only
 /// blocks we are missing. Zakura stops every chain's replay walk at the first
 /// block whose hash is in the one hint set, whichever chain the hint came from,
@@ -493,11 +686,20 @@ fn remember_recent(recent: &mut Vec<String>, hash: &str) {
 ///
 /// Zakura cannot look up fork blocks by hash over RPC, so only main-chain
 /// heights are queried. A failed lookup only costs that chain's hint.
+///
+/// Long outage (nothing captured on the active chain within the window): with
+/// no hints Zakura resends every chain in full, the shared prefix once per
+/// fork. A few forks exceed its 200-block subscriber buffer, and it drops the
+/// subscription before sending anything, on every reconnect (2026-12-17, NU8).
+/// Instead the first subscription names every fork tip (their walks send
+/// nothing) and a main-chain block `FIRST_REPLAY_BUDGET` below the tip, so it
+/// resends at most that much of the active chain. The caller reconnects once
+/// that replay is journaled; fork branches then cost only their own blocks.
 async fn resume_hints<F, Fut>(
     tips: &[super::rpc::ChainTip],
     captured: impl Fn(&str) -> bool,
     mut main_hash_at: F,
-) -> Vec<String>
+) -> ResumePlan
 where
     F: FnMut(u64) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
@@ -508,7 +710,10 @@ where
         .map(|t| t.height)
         .max()
     else {
-        return Vec::new();
+        return ResumePlan {
+            hints: Vec::new(),
+            catch_up_tip: None,
+        };
     };
     let floor = best.saturating_sub(RESUME_HINT_WINDOW);
     let mut cache: HashMap<u64, Option<String>> = HashMap::new();
@@ -530,6 +735,29 @@ where
                 }
             }
         }
+    }
+    if active_hint.is_none() {
+        let active = tips
+            .iter()
+            .find(|t| t.status == "active")
+            .expect("best is an active tip");
+        let mut hints: Vec<String> = tips
+            .iter()
+            .filter(|t| t.status != "active")
+            .map(|t| t.hash.clone())
+            .collect();
+        let bound = best.saturating_sub(FIRST_REPLAY_BUDGET);
+        if bound > 0 {
+            if let Some(hash) = cached_main_hash(&mut cache, &mut main_hash_at, bound).await {
+                hints.push(hash);
+            }
+        }
+        hints.dedup();
+        hints.truncate(zakura_chain::parameters::MAX_NON_FINALIZED_CHAIN_FORKS);
+        return ResumePlan {
+            hints,
+            catch_up_tip: Some(active.hash.clone()),
+        };
     }
     let mut hints: Vec<String> = Vec::new();
     for tip in tips {
@@ -553,7 +781,10 @@ where
         }
     }
     hints.truncate(zakura_chain::parameters::MAX_NON_FINALIZED_CHAIN_FORKS);
-    hints
+    ResumePlan {
+        hints,
+        catch_up_tip: None,
+    }
 }
 
 async fn cached_main_hash<F, Fut>(
@@ -735,8 +966,11 @@ async fn run_capture_inner(
             // node cannot be asked.
             // A fresh baseline is already exactly the node's tips: resume hints would
             // instead replay retained history that this observer never received.
-            let hints = if baselined {
-                Vec::new()
+            let plan = if baselined {
+                ResumePlan {
+                    hints: Vec::new(),
+                    catch_up_tip: None,
+                }
             } else {
                 match rpc.get_chain_tips().await {
                     Ok(tips) => {
@@ -752,13 +986,23 @@ async fn run_capture_inner(
                         )
                         .await
                     }
-                    Err(_) => Vec::new(),
+                    Err(_) => ResumePlan {
+                        hints: Vec::new(),
+                        catch_up_tip: None,
+                    },
                 }
             };
-            let hint_list = if hints.is_empty() {
+            let catch_up_tip = plan.catch_up_tip;
+            if catch_up_tip.is_some() {
+                tracing::warn!(
+                    budget = FIRST_REPLAY_BUDGET,
+                    "capture resume point is outside the window; replaying the active chain first, fork branches after"
+                );
+            }
+            let hint_list = if plan.hints.is_empty() {
                 journal.health.heads.clone()
             } else {
-                hints
+                plan.hints
             };
             let heads = hint_list
                 .iter()
@@ -854,7 +1098,19 @@ async fn run_capture_inner(
                     }
                     CaptureEvent::Closed => break,
                 };
-                let evidence = decode(&message, received, receipt_session.clone())?;
+                let evidence = match decode(&message, received, receipt_session.clone()) {
+                    Ok(evidence) => evidence,
+                    // This build cannot parse it (e.g. a network upgrade it
+                    // predates). Keep the receipt and stay subscribed: later
+                    // blocks, and a later build, can still use it.
+                    Err(reason) if reason.starts_with(UNDECODABLE) => {
+                        tokio::task::block_in_place(|| {
+                            journal.quarantine(&message, received, receipt_session.clone(), &reason)
+                        })?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let write_started = Instant::now();
                 let stored =
                     tokio::task::block_in_place(|| journal.store(evidence, &message.data))?;
@@ -871,6 +1127,15 @@ async fn run_capture_inner(
                     }
                 }
                 persist_max_ms = persist_max_ms.max(write_started.elapsed().as_secs_f64() * 1000.0);
+                // Catch-up replay journaled: reconnect so normal resume hints can
+                // fetch the fork branches this subscription held back.
+                if receiver.is_empty()
+                    && catch_up_tip
+                        .as_deref()
+                        .is_some_and(|tip| journal.has_captured(tip))
+                {
+                    return Err(PLANNED_RECONNECT.into());
+                }
                 if !forced_reconnect && reconnect_after.is_some_and(|n| new_blocks >= n) {
                     forced_reconnect = true;
                     return Err(
@@ -896,6 +1161,13 @@ async fn run_capture_inner(
                 .map_or("capture stream ended", String::as_str),
             now_ms(),
         );
+        if result
+            .as_ref()
+            .is_err_and(|error| error == PLANNED_RECONNECT)
+        {
+            tracing::info!("capture catch-up replay journaled; reconnecting for fork branches");
+            continue;
+        }
         if let Err(error) = result {
             tokio::task::block_in_place(|| journal.gap(&error))?;
             if error == "capture journal full"
@@ -953,6 +1225,36 @@ async fn run_capture_inner(
 /// True when migration 042's observer coverage columns exist on the relation the
 /// unqualified name resolves to (search path, so test temp schemas apply too).
 pub(crate) const COVERAGE_COLUMNS_SQL: &str = "SELECT count(*) = 6 FROM pg_attribute WHERE attrelid = to_regclass('block_capture_observers') AND NOT attisdropped AND attname IN ('coverage_since','unobserved_ms','outage_since','recent_gaps','pending_bytes','journal_max_bytes')";
+
+/// A pooled connection that is closed, not reused, unless `done` is called.
+struct DiscardUnlessDone(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+
+impl DiscardUnlessDone {
+    fn done(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl std::ops::Deref for DiscardUnlessDone {
+    type Target = sqlx::PgConnection;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("connection present until done")
+    }
+}
+
+impl std::ops::DerefMut for DiscardUnlessDone {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("connection present until done")
+    }
+}
+
+impl Drop for DiscardUnlessDone {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.0.take() {
+            conn.close_on_drop();
+        }
+    }
+}
 
 /// One connection, bounded statements and batches keep this separate from canonical ingestion.
 struct DatabaseSink {
@@ -1308,11 +1610,16 @@ impl DatabaseSink {
         for evidence in &records {
             blocks.push(self.verified_block(journal, evidence).await?);
         }
-        let mut conn = self
+        let conn = self
             .pool
             .acquire()
             .await
             .map_err(|_| "capture database unavailable")?;
+        // An error or a delivery timeout (this future dropped mid-transaction)
+        // must not return the connection to the one-connection pool: it can be
+        // left "idle in transaction (aborted)", failing every later delivery
+        // (2026-12-17). Only a completed delivery keeps the connection.
+        let mut conn = DiscardUnlessDone(Some(conn));
         // Prevent accidentally delivering one network's evidence into the other's DB.
         // Existing canonical genesis is the authority; an empty DB is not accepted.
         let genesis: Option<String> =
@@ -1384,7 +1691,7 @@ impl DatabaseSink {
             }
             tx.commit().await.map_err(|_| "capture database commit")?;
         }
-        drop(conn);
+        conn.done();
         // The saved resume heads precede file deletion. Crash replay is harmless:
         // primary keys preserve the original block and per-observer receipt.
         tokio::task::block_in_place(|| journal.save_health())?;
@@ -1438,12 +1745,13 @@ mod tests {
                     .and_then(|n| n.parse::<u64>().ok())
                     .is_some_and(|n| n <= 3_544_984)
         };
-        let hints = resume_hints(&tips, captured, |h| {
+        let plan = resume_hints(&tips, captured, |h| {
             std::future::ready(main.get(&h).cloned().ok_or_else(|| "missing".to_string()))
         })
         .await;
+        assert_eq!(plan.catch_up_tip, None);
         assert_eq!(
-            hints,
+            plan.hints,
             vec![
                 "main3544984".to_string(), // node resends 3_544_985..986 only
                 "forkA".into(),            // tip captured: nothing resent
@@ -1454,18 +1762,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_hints_omit_fork_points_when_the_main_chain_has_no_hint() {
-        // Long outage: nothing captured within the window.
+    async fn resume_hints_bound_a_long_outage_to_a_catch_up_replay() {
+        // Long outage: nothing captured within the window. Fork tips are named so
+        // their walks send nothing, and the main chain replays at most
+        // FIRST_REPLAY_BUDGET blocks; fork branches follow on the reconnect.
         let tips = vec![tip("t", "active", 1_000, 0), tip("f", "valid-fork", 990, 2)];
-        let hints = resume_hints(
+        let plan = resume_hints(
             &tips,
             |_| false,
             |h| std::future::ready(Ok(format!("m{h}"))),
         )
         .await;
-        // Nothing captured on the main chain: no main-chain hint at all, since a
-        // fork point would also end the main chain's replay.
-        assert!(hints.is_empty());
+        assert_eq!(
+            plan.hints,
+            vec!["f".to_string(), format!("m{}", 1_000 - FIRST_REPLAY_BUDGET)]
+        );
+        assert_eq!(plan.catch_up_tip.as_deref(), Some("t"));
+        // The bound lookup failing still names the fork tips.
+        let plan = resume_hints(
+            &tips,
+            |_| false,
+            |h| {
+                std::future::ready(if h >= 995 {
+                    Ok(format!("m{h}"))
+                } else {
+                    Err("rpc".into())
+                })
+            },
+        )
+        .await;
+        assert_eq!(plan.hints, vec!["f".to_string()]);
+        assert_eq!(plan.catch_up_tip.as_deref(), Some("t"));
         // RPC failing below 995: the active chain still finds 995; the fork's lookup fails.
         let hints = resume_hints(
             &tips,
@@ -1479,7 +1806,8 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(hints, vec!["m995".to_string()]);
+        assert_eq!(hints.hints, vec!["m995".to_string()]);
+        assert_eq!(hints.catch_up_tip, None);
         // No active tip at all: no hints, the caller falls back to its heads.
         assert!(resume_hints(
             &tips[1..],
@@ -1487,6 +1815,7 @@ mod tests {
             |_| std::future::ready(Ok(String::new()))
         )
         .await
+        .hints
         .is_empty());
     }
 
@@ -1530,7 +1859,8 @@ mod tests {
                 let hints = resume_hints(&tips, captured, |h| {
                     std::future::ready(main.get(&h).cloned().ok_or_else(|| "missing".into()))
                 })
-                .await;
+                .await
+                .hints;
                 let replay = zakura_replay(&chains, &hints);
                 for chain in &chains {
                     for hash in chain.iter().filter(|h| !captured(h)) {
@@ -1550,6 +1880,58 @@ mod tests {
                     "head {head}: replay {}",
                     replay.len()
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn long_outage_recovers_every_retained_block_within_the_node_buffer() {
+        // 2026-12-17 (NU8): heads stuck at 3_684_999 while the node held the
+        // main chain to 3_685_260 plus forks. Unhinted, Zakura resent every
+        // chain in full (> its 200-block buffer) and dropped us every time.
+        const NODE_BUFFER: usize = 200;
+        let (lo, hi) = (3_685_100_u64, 3_685_260_u64); // retained non-finalized range
+        let main = main_chain(lo, hi);
+        let main_hashes: Vec<String> = (lo..=hi).map(|h| format!("main{h}")).collect();
+        let mut chains = vec![main_hashes.clone()];
+        let mut tips = vec![tip(&format!("main{hi}"), "active", hi, 0)];
+        for fp in [3_685_189_u64, 3_685_213, 3_685_240] {
+            let mut chain: Vec<String> = (lo..=fp).map(|h| format!("main{h}")).collect();
+            chain.push(format!("fork{fp}"));
+            chains.push(chain);
+            tips.push(tip(&format!("fork{fp}"), "valid-fork", fp + 1, 1));
+        }
+        let stale_heads = vec!["main3684999".to_string()];
+        // Before: no hints, so the stale heads were sent and matched nothing.
+        assert!(zakura_replay(&chains, &stale_heads).len() > NODE_BUFFER);
+
+        let mut have: std::collections::HashSet<String> = Default::default();
+        let lookup =
+            |h: u64| std::future::ready(main.get(&h).cloned().ok_or_else(|| "missing".to_string()));
+        // First subscription: bounded catch-up of the active chain only.
+        let plan = resume_hints(&tips, |h| have.contains(h), lookup).await;
+        let replay = zakura_replay(&chains, &plan.hints);
+        assert!(replay.len() <= FIRST_REPLAY_BUDGET as usize && replay.len() < NODE_BUFFER);
+        assert!(replay.iter().all(|h| h.starts_with("main")));
+        assert_eq!(plan.catch_up_tip, Some(format!("main{hi}")));
+        have.extend(replay);
+        // Planned reconnect: only the fork branches are resent.
+        let plan = resume_hints(&tips, |h| have.contains(h), lookup).await;
+        assert_eq!(plan.catch_up_tip, None);
+        let replay = zakura_replay(&chains, &plan.hints);
+        assert_eq!(replay, vec!["fork3685189", "fork3685213", "fork3685240"]);
+        have.extend(replay);
+        // Everything above the budget bound, on every chain, was recovered.
+        let bound = hi - FIRST_REPLAY_BUDGET;
+        for chain in &chains {
+            for hash in chain {
+                let height = hash
+                    .trim_start_matches(char::is_alphabetic)
+                    .parse::<u64>()
+                    .unwrap();
+                if height > bound || hash.starts_with("fork") {
+                    assert!(have.contains(hash), "{hash} not recovered");
+                }
             }
         }
     }
@@ -1798,21 +2180,30 @@ mod tests {
         }
     }
 
+    const DELIVERY_TEST_TABLES: &str = "CREATE TEMP TABLE blocks(height bigint PRIMARY KEY, hash text UNIQUE);
+            CREATE TEMP TABLE captured_blocks(hash text PRIMARY KEY,network text,height bigint,previous_block_hash text,timestamp bigint,first_seen_at timestamptz,miner_address text,coinbase_hex text,raw_block bytea,raw_pruned boolean DEFAULT false);
+            CREATE TEMP TABLE block_capture_observers(observer text PRIMARY KEY,network text,collection_started_at timestamptz DEFAULT now(),heartbeat_at timestamptz DEFAULT now(),stream_connected boolean,gaps bigint,pending_records integer,last_gap text,last_gap_at timestamptz);
+            CREATE TEMP TABLE block_capture_receipts(observer text, hash text REFERENCES captured_blocks(hash),received_at timestamptz,receipt_session text,receipt_order bigint,PRIMARY KEY(observer,hash));
+            INSERT INTO blocks VALUES (0,'00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08')";
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn database_delivery_recovers_deduplicates_and_reclaims_only_acknowledged_files() {
         let url = std::env::var("DATABASE_URL").expect("disposable DATABASE_URL required");
         let path = directory();
+        // A failed delivery closes its connection (it may be left mid-transaction),
+        // so the session-local tables are created on every new connection.
         let pool = PgPoolOptions::new()
             .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::Executor::execute(conn, DELIVERY_TEST_TABLES)
+                        .await
+                        .map(|_| ())
+                })
+            })
             .connect(&url)
             .await
             .unwrap();
-        sqlx::raw_sql("CREATE TEMP TABLE blocks(height bigint PRIMARY KEY, hash text UNIQUE);
-            CREATE TEMP TABLE captured_blocks(hash text PRIMARY KEY,network text,height bigint,previous_block_hash text,timestamp bigint,first_seen_at timestamptz,miner_address text,coinbase_hex text,raw_block bytea,raw_pruned boolean DEFAULT false);
-            CREATE TEMP TABLE block_capture_observers(observer text PRIMARY KEY,network text,collection_started_at timestamptz DEFAULT now(),heartbeat_at timestamptz DEFAULT now(),stream_connected boolean,gaps bigint,pending_records integer,last_gap text,last_gap_at timestamptz);
-            CREATE TEMP TABLE block_capture_receipts(observer text, hash text REFERENCES captured_blocks(hash),received_at timestamptz,receipt_session text,receipt_order bigint,PRIMARY KEY(observer,hash));
-            INSERT INTO blocks VALUES (0,'00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08')")
-            .execute(&pool).await.unwrap();
         let sink = DatabaseSink {
             pool,
             observer: "test-observer".into(),
@@ -1834,10 +2225,15 @@ mod tests {
         assert_eq!(journal.records.len(), 1);
         drop(journal);
         let mut journal = Journal::open(&path, "mainnet", DEFAULT_JOURNAL_BYTES).unwrap();
-        sqlx::query("ALTER TABLE captured_blocks DROP CONSTRAINT simulate_unavailable")
-            .execute(&sink.pool)
-            .await
-            .unwrap();
+        // The failed delivery's connection was discarded, not reused: the next
+        // connection is a fresh session without the simulated fault.
+        let fault: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_constraint WHERE conname = 'simulate_unavailable'",
+        )
+        .fetch_one(&sink.pool)
+        .await
+        .unwrap();
+        assert_eq!(fault, 0);
         sink.flush(&mut journal, MAX_FLUSH_BATCH).await.unwrap();
         assert!(journal.records.is_empty());
         assert_eq!(journal.bytes, 0);
@@ -2270,6 +2666,70 @@ mod tests {
         assert!(resumed.health.heads.contains(&evidence.hash));
         drop(resumed);
         assert!(Journal::open(&path, "testnet", DEFAULT_JOURNAL_BYTES).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn undecodable_blocks_keep_their_receipt_until_a_build_can_read_them() {
+        let path = directory();
+        let message = fixture();
+        // A block this build cannot parse (here: truncated bytes) is kept with
+        // its receive time, once, and the reason names the parser failure.
+        let unreadable = super::super::grpc::proto::BlockAndHash {
+            hash: message.hash.clone(),
+            data: message.data[..80].to_vec(),
+            receipt_order: Some(7),
+        };
+        let reason = decode(&unreadable, 1, None).unwrap_err();
+        assert!(
+            reason.starts_with(UNDECODABLE) && reason.len() > UNDECODABLE.len(),
+            "{reason}"
+        );
+        let mut journal = Journal::open(&path, "mainnet", DEFAULT_JOURNAL_BYTES).unwrap();
+        assert!(journal
+            .quarantine(&unreadable, 555, Some("s1".into()), &reason)
+            .unwrap());
+        assert!(!journal
+            .quarantine(&unreadable, 556, Some("s1".into()), &reason)
+            .unwrap());
+        assert_eq!(journal.undecoded, 1);
+        assert!(journal
+            .health
+            .last_gap
+            .as_deref()
+            .unwrap()
+            .contains("kept for re-decoding"));
+        drop(journal);
+        // Still unreadable on restart: kept, not delivered, not lost.
+        let journal = Journal::open(&path, "mainnet", DEFAULT_JOURNAL_BYTES).unwrap();
+        assert_eq!(journal.undecoded, 1);
+        assert!(journal.records.is_empty());
+        drop(journal);
+        // A build that can read it (simulated: the full bytes under the same
+        // receipt) recovers it with the ORIGINAL receive time and session.
+        let hash = hex::encode(&message.hash);
+        let file = path.join(format!("{hash}.{UNDECODED_EXTENSION}"));
+        let receipt = UndecodedReceipt {
+            hash: hash.clone(),
+            received_at_ms: 555,
+            receipt_session: Some("s1".into()),
+            receipt_order: Some(7),
+            raw_bytes: message.data.len(),
+        };
+        let meta = serde_json::to_vec(&receipt).unwrap();
+        let mut bytes = UNDECODED_MAGIC.to_vec();
+        bytes.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(&message.data);
+        std::fs::write(&file, bytes).unwrap();
+        let journal = Journal::open(&path, "mainnet", DEFAULT_JOURNAL_BYTES).unwrap();
+        assert_eq!(journal.undecoded, 0);
+        assert!(!file.exists());
+        let evidence = &journal.records[&hash];
+        assert_eq!(evidence.received_at_ms, 555);
+        assert_eq!(evidence.receipt_session.as_deref(), Some("s1"));
+        assert!(journal.health.heads.contains(&hash));
+        drop(journal);
         std::fs::remove_dir_all(path).unwrap();
     }
 

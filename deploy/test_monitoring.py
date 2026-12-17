@@ -1,4 +1,5 @@
 """Unit and consistency tests for deploy/monitoring (no network, no root, no YAML library)."""
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -229,6 +230,160 @@ class HostTextfileTests(unittest.TestCase):
             host.relay_api_metrics(m, os.path.join(d, 'missing.prom'), d)
             self.assertFalse(os.path.exists(os.path.join(d, 'zecblock_api.prom')))
             self.assertNotIn('zecblock_api_metrics_relay_ok', m.render())
+
+
+INDEXER_SHOW = '''Id=cipherscan-rust.service
+ExecStart={ path=/usr/bin/flock ; argv[]=/usr/bin/flock -n /run/cipherscan-indexer.lock BIN_LIVE live ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+Environment=
+EnvironmentFiles=/etc/live.env (ignore_errors=no)
+WorkingDirectory=/root/cipherscan-rust
+
+Id=cipherscan-orphan-collector.service
+ExecStart={ path=BIN_COLLECTOR ; argv[]=BIN_COLLECTOR orphan-collect --journal /var/lib/cipherscan-orphan-collector --observer local-node ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+Environment=TOKIO_WORKER_THREADS=2
+EnvironmentFiles=/etc/collector.env (ignore_errors=no)
+WorkingDirectory=/var/lib/cipherscan-orphan-collector
+
+Id=cipherscan-observer-orphan-archive.service
+ExecStart={ path=BIN_MISSING ; argv[]=BIN_MISSING archive-observer-orphans --watch ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+Environment=
+EnvironmentFiles=
+WorkingDirectory=
+'''
+INDEXER_LIST = ('cipherscan-rust.service loaded active running Indexer\n'
+                'cipherscan-orphan-collector.service loaded inactive dead Collector\n'
+                'cipherscan-observer-orphan-archive.service loaded active running Archive\n')
+ENV_FILES = {
+    '/etc/live.env': 'DATABASE_URL=postgresql://user:secret@127.0.0.1/db\nNETWORK="mainnet"\n',
+    '/etc/collector.env': 'DATABASE_URL="postgresql://zecblock_capture:secret@127.0.0.1/db"\nNETWORK=testnet\n',
+}
+
+
+class IndexerArtifactTests(unittest.TestCase):
+    def fixture(self, d):
+        live = os.path.join(d, 'cipherscan-rust-main-abc', 'cipherscan-indexer')
+        coll = os.path.join(d, 'cipherscan-orphan-collector', 'cipherscan-indexer')
+        for path, body in ((live, b'live build'), (coll, b'collector build')):
+            os.makedirs(os.path.dirname(path))
+            with open(path, 'wb') as f:
+                f.write(body)
+        show = (INDEXER_SHOW.replace('BIN_LIVE', live).replace('BIN_COLLECTOR', coll)
+                .replace('BIN_MISSING', os.path.join(d, 'missing', 'cipherscan-indexer')))
+
+        def runner(cmd):
+            return Result(0, INDEXER_LIST if cmd[1] == 'list-units' else show)
+
+        def reader(path, limit):
+            if path not in ENV_FILES:
+                raise FileNotFoundError(path)
+            return ENV_FILES[path]
+        return live, coll, runner, reader
+
+    def test_network_mirrors_indexer_config(self):
+        self.assertEqual(host.indexer_network('cipherscan-rust.service', {}), 'mainnet')
+        self.assertEqual(host.indexer_network('cipherscan-rust-testnet.service', {}), 'testnet')
+        self.assertEqual(host.indexer_network('cipherscan-rust.service', {'NETWORK': 'Testnet'}), 'testnet')
+        self.assertEqual(host.indexer_network('cipherscan-rust-testnet.service', {'NETWORK': 'mainnet'}), 'mainnet')
+        self.assertEqual(host.indexer_network('x.service', {'NETWORK': 'bogus'}), 'mainnet')
+        self.assertEqual(host.indexer_network('x.service', {'ZEBRA_STATE_PATH': '/root/.cache/zebra/state/v27/testnet'}),
+                         'testnet')
+        self.assertEqual(host.indexer_network('cipherscan-crosslink.service', {'NETWORK': 'testnet'}), 'crosslink')
+
+    def test_unit_environment_keeps_only_network_keys(self):
+        block = {'Environment': ['TOKIO_WORKER_THREADS=2 "NETWORK=regtest"'],
+                 'EnvironmentFiles': ['/etc/collector.env (ignore_errors=no)'],
+                 'WorkingDirectory': ['/srv']}
+        env = host.unit_environment(block, lambda p, n: ENV_FILES[p] if p in ENV_FILES else 'NETWORK=mainnet\n')
+        self.assertEqual(env, {'NETWORK': 'testnet'})  # EnvironmentFile wins over Environment and .env
+        env = host.unit_environment({'Environment': ['NETWORK=regtest']}, lambda p, n: '')
+        self.assertEqual(env, {'NETWORK': 'regtest'})
+
+    def test_collect_exports_fingerprints_and_survives_unreadable_unit(self):
+        with tempfile.TemporaryDirectory() as d:
+            live, coll, runner, reader = self.fixture(d)
+            cache = os.path.join(d, 'state', 'cache.json')
+            m = host.Metrics()
+            host.collect_indexer_artifacts(m, runner=runner, cache_path=cache, env_reader=reader)
+            text = m.render()
+            live_sha = hashlib.sha256(b'live build').hexdigest()[:12]
+            coll_sha = hashlib.sha256(b'collector build').hexdigest()[:12]
+            self.assertIn(f'zecblock_indexer_artifact_info{{command="live",network="mainnet",path="{live}",'
+                          f'sha256="{live_sha}",unit="cipherscan-rust.service"}} 1\n', text)
+            self.assertIn(f'zecblock_indexer_artifact_info{{command="orphan-collect",network="testnet",path="{coll}",'
+                          f'sha256="{coll_sha}",unit="cipherscan-orphan-collector.service"}} 1\n', text)
+            self.assertIn('zecblock_indexer_unit_running{unit="cipherscan-orphan-collector.service"} 0\n', text)
+            self.assertIn('zecblock_indexer_unit_running{unit="cipherscan-observer-orphan-archive.service"} 1\n', text)
+            self.assertIn('zecblock_indexer_artifact_errors 1\n', text)
+            self.assertIn('zecblock_indexer_artifact_discovery_ok 1\n', text)
+            self.assertRegex(text, r'zecblock_indexer_artifact_mtime_seconds\{unit="cipherscan-rust.service"\} [0-9.]+\n')
+            self.assertNotIn('secret', text)
+            self.assertNotIn('DATABASE_URL', text)
+            self.assertNotIn('secret', pathlib.Path(cache).read_text())
+
+    def test_hash_cache_reused_until_file_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            live, coll, runner, reader = self.fixture(d)
+            cache = os.path.join(d, 'cache.json')
+            host.collect_indexer_artifacts(host.Metrics(), runner=runner, cache_path=cache, env_reader=reader)
+            doc = json.loads(pathlib.Path(cache).read_text())
+            self.assertEqual(sorted(doc), sorted([live, coll]))
+            doc[live]['sha256'] = 'f' * 64  # a cache hit returns this instead of rehashing
+            pathlib.Path(cache).write_text(json.dumps(doc))
+            m = host.Metrics()
+            host.collect_indexer_artifacts(m, runner=runner, cache_path=cache, env_reader=reader)
+            self.assertIn('sha256="ffffffffffff"', m.render())
+            with open(live, 'wb') as f:
+                f.write(b'new live build!')  # size changes: rehash
+            m = host.Metrics()
+            host.collect_indexer_artifacts(m, runner=runner, cache_path=cache, env_reader=reader)
+            self.assertIn('sha256="%s"' % hashlib.sha256(b'new live build!').hexdigest()[:12], m.render())
+
+    def test_systemctl_failure_does_not_fail_the_run(self):
+        m = host.Metrics()
+        host.collect_indexer_artifacts(m, runner=lambda cmd: Result(1), cache_path='/nonexistent/cache.json')
+        text = m.render()
+        self.assertIn('zecblock_indexer_artifact_discovery_ok 0\n', text)
+        self.assertIn('zecblock_indexer_artifact_errors 0\n', text)
+
+        def boom(cmd):
+            raise OSError('no systemctl')
+        m = host.Metrics()
+        host.collect_indexer_artifacts(m, runner=boom, cache_path='/nonexistent/cache.json')
+        self.assertIn('zecblock_indexer_artifact_discovery_ok 0\n', m.render())
+
+    def test_undecoded_counts_per_journal(self):
+        with tempfile.TemporaryDirectory() as d:
+            local = os.path.join(d, 'cipherscan-orphan-collector')
+            remote = os.path.join(d, 'cipherscan-remote-collector')
+            for path in (local, os.path.join(remote, 'partner'), os.path.join(remote, 'quiet')):
+                os.makedirs(path)
+            for name in ('a' * 64 + '.undecoded', 'b' * 64 + '.undecoded', 'c' * 64 + '.receipt',
+                         'notahash.undecoded'):
+                pathlib.Path(local, name).write_text('x')
+            os.makedirs(os.path.join(local, 'd' * 64 + '.undecoded'))  # directories do not count
+            pathlib.Path(remote, 'partner', 'e' * 64 + '.undecoded').write_text('x')
+            pathlib.Path(remote, 'stray-file').write_text('x')
+            m = host.Metrics()
+            host.collect_undecoded(m, local=local, remote_root=remote)
+            text = m.render()
+            self.assertIn('zecblock_capture_undecoded_records{journal="cipherscan-orphan-collector"} 2\n', text)
+            self.assertIn('zecblock_capture_undecoded_records{journal="partner"} 1\n', text)
+            self.assertIn('zecblock_capture_undecoded_records{journal="quiet"} 0\n', text)
+            self.assertNotIn('stray-file', text)
+            self.assertIn('zecblock_capture_undecoded_scan_errors 0\n', text)
+
+    def test_undecoded_skips_missing_journals(self):
+        m = host.Metrics()
+        host.collect_undecoded(m, local='/nonexistent/a', remote_root='/nonexistent/b')
+        text = m.render()
+        self.assertNotRegex(text, r'(?m)^zecblock_capture_undecoded_records\{')
+        self.assertIn('zecblock_capture_undecoded_scan_errors 0\n', text)
+
+    def test_textfile_unit_can_read_journals_and_keep_its_cache(self):
+        unit = (ROOT / 'systemd/zecblock-host-textfile.service').read_text()
+        self.assertRegex(unit, r'(?m)^CapabilityBoundingSet=.*\bCAP_DAC_READ_SEARCH\b')
+        self.assertRegex(unit, r'(?m)^StateDirectory=zecblock-host-textfile$')
+        self.assertTrue(host.ARTIFACT_CACHE.startswith('/var/lib/zecblock-host-textfile/'))
 
 
 FULL_PROBE = {'observers': True, 'receipts': True, 'misses': True, 'coverage_042': True,

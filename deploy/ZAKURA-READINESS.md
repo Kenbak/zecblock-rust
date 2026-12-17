@@ -74,3 +74,41 @@ v7 transaction.
 upgrade whose branch ID this build does not know, and `live` logs it at startup.
 That catches a missing upgrade before activation. It cannot catch a changed v7
 version group ID under a known branch ID; check that against the release notes.
+
+## Activation gate: every indexer unit on every host
+
+The live indexer is not the only process that decodes blocks. On 2026-12-17
+NU8 activated at mainnet height 3,685,000 while the orphan collectors still ran
+a pre-NU8 build, and observer capture stopped across the fleet for about 1 h 45 m.
+Before any network upgrade activates, every systemd unit that runs
+`cipherscan-indexer` must run a build that decodes the new format:
+
+| Host | Unit | Binary |
+|---|---|---|
+| mainnet primary | `cipherscan-rust.service` (`live`, behind `flock`) | versioned `/root/cipherscan-rust-main-<sha>/` |
+| mainnet primary | `cipherscan-orphan-collector.service` (`orphan-collect`) | `/opt/cipherscan-orphan-collector/` |
+| mainnet primary | `cipherscan-observer-orphan-archive.service` (`archive-observer-orphans`) | `/opt/cipherscan-observer-orphan-archive/` |
+| each observer | `cipherscan-observer-collector.service` | `/opt/cipherscan-orphan-collector/` |
+| each observer | every `cipherscan-remote-collector@<name>.service` instance | `/opt/cipherscan-remote-collector/` |
+| testnet | `cipherscan-rust-testnet.service` and any collectors there | as installed |
+
+1. Build once, record the SHA-256 and test the build against the new format
+   (activation fixtures, a testnet replay).
+2. Run the observer collectors on testnet through the testnet activation
+   first. A collector that cannot decode a block saves it as
+   `<hash>.undecoded` and raises `CaptureUndecodableBlocks`; testnet must
+   finish the activation with none left.
+3. Deploy the live indexer as before (separate, versioned directory). On every
+   host, run `deploy/deploy-indexer-artifact.py --artifact <file> --sha256 <hex>
+   --dry-run`, then without `--dry-run`. It finds every unit that runs
+   `cipherscan-indexer`, keeps `<path>.before-<old sha>`, installs atomically,
+   restarts the running units and checks they stay up. It reports whether the
+   live indexer matches but never writes it.
+4. Confirm on the monitor: `zecblock_indexer_artifact_info` shows one
+   `sha256` per network for all running units, and `IndexerArtifactDrift`,
+   `IndexerArtifactUnreadable` and `CaptureUndecodableBlocks` are clear on
+   every host. Do not treat activation as ready until they are.
+
+After activation, a `CaptureUndecodableBlocks` alert means a unit was missed:
+install the build on that host and restart its collectors, which decode the
+saved blocks on start.
