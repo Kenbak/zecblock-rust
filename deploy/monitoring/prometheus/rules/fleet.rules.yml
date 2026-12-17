@@ -32,6 +32,12 @@ groups:
         expr: >
           max by (host, network) (end_of_support_remaining_blocks) * 25 / 86400
           and on (host, network) max by (host, network) (end_of_support_enforced) == 1
+      - record: zecblock:indexer_artifact_running
+        # Build (sha256 prefix) of each cipherscan-indexer unit that is not
+        # inactive. Stopped units (the passive standby's indexer) do not count.
+        expr: >
+          zecblock_indexer_artifact_info
+          and on (instance, unit) zecblock_indexer_unit_running == 1
 
   - name: zecblock-hosts
     rules:
@@ -504,6 +510,18 @@ groups:
           summary: "This observer's node saw {{ $value }} competing blocks that the collector did not record."
           impact: "Those orphans are missing from this observer's data (other observers may still have them)."
           action: "Check the collector logs on that observer; a restart usually helps."
+      - alert: CaptureUndecodableBlocks
+        # The collector saves a block it cannot decode as <hash>.undecoded in
+        # its journal and decodes it again on the next start (2026-12-17: NU8
+        # activated while the collectors ran a pre-NU8 build).
+        expr: zecblock_capture_undecoded_records > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          title: "Collector cannot read new blocks"
+          summary: "The {{ $labels.journal }} collector has saved {{ $value }} blocks its build cannot parse, most likely because of a network upgrade."
+          impact: "Receipts are being preserved on disk, but they are not recorded until a build that decodes the new block format runs."
+          action: "Deploy a build that decodes the new format to all indexer units (deploy/deploy-indexer-artifact.py on each host), then restart the collectors to recover the saved blocks."
 
   - name: zecblock-census
     rules:
@@ -561,6 +579,38 @@ groups:
           summary: "There has been no node-map snapshot in the last 7 days."
           impact: "The node map on the website has no current data."
           action: "Check the census job on the main server and its logs."
+
+  - name: zecblock-indexer-build
+    # zecblock-host-textfile.py fingerprints the binary of every unit that runs
+    # cipherscan-indexer. 2026-12-17: NU8 activated while the orphan collectors
+    # still ran a pre-NU8 build, and observer capture stopped for about 1 h 45 m.
+    rules:
+      - alert: IndexerArtifactDrift
+        # A running unit whose build differs from every running live indexer of
+        # its network, only while that network has more than one distinct build.
+        expr: >
+          (
+            zecblock:indexer_artifact_running{command!="live"}
+            unless on (network, sha256) zecblock:indexer_artifact_running{command="live"}
+          )
+          and on (network)
+          count by (network) (count by (network, sha256) (zecblock:indexer_artifact_running)) > 1
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          title: "Indexer builds differ"
+          summary: "{{ $labels.unit }} runs cipherscan-indexer build {{ $labels.sha256 }}, which differs from the {{ $labels.network }} live indexer (cipherscan-rust.service on mainnet)."
+          impact: "A unit on another build may stop reading blocks at the next network upgrade, as the observer collectors did when NU8 activated."
+          action: "All units that run cipherscan-indexer must run the same build before a network upgrade. Install the live indexer's build on this server with deploy/deploy-indexer-artifact.py (try --dry-run first)."
+      - alert: IndexerArtifactUnreadable
+        expr: zecblock_indexer_artifact_errors > 0 or zecblock_indexer_artifact_discovery_ok == 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          title: "Indexer build check blind"
+          summary: "The host health script could not list the indexer units or read the program file of one of them."
+          impact: "Monitoring cannot tell whether every indexer unit on this server runs the same build."
+          action: "On the server, run: python3 /opt/zecblock-monitor/bin/zecblock-host-textfile.py --stdout and check the zecblock_indexer_artifact_* lines."
 
   - name: zecblock-host-health-checks
     # Metrics written by the per-host health scripts (check-indexer-health.sh,

@@ -1,5 +1,5 @@
 [Unit]
-Description=ZecBlock host security/clock textfile metrics (CVE-2026-98432 nft, reboot, chrony)
+Description=ZecBlock host textfile metrics (CVE-2026-98432 nft, reboot, chrony, indexer builds, collector journals)
 # zecblock_host.prom persists across reboots. Enabled via [Install] below, every
 # node_exporter start (boot included) first rewrites it, so the first scrape
 # never serves pre-reboot readings. Wants= only: a failed run does not block
@@ -19,13 +19,18 @@ PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/var/lib/prometheus/node-exporter
+# SHA-256 cache of cipherscan-indexer binaries (hash once per new build, not every minute).
+StateDirectory=zecblock-host-textfile
+StateDirectoryMode=0700
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
-# nft needs netlink + CAP_NET_ADMIN to read the ruleset; chronyc uses its Unix socket.
+# nft needs netlink + CAP_NET_ADMIN to read the ruleset; chronyc and systemctl use Unix sockets.
+# CAP_DAC_READ_SEARCH: list the observer collectors' 0700 journals owned by the
+# zakura user (counts .undecoded files only) and hash their binaries.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
-CapabilityBoundingSet=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
 
 [Install]
 WantedBy=prometheus-node-exporter.service
