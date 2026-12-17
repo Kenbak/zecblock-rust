@@ -801,3 +801,98 @@ tests:
       - eval_time: 8m
         alertname: AlertmanagerConfigReloadFailed
         exp_alerts: []
+
+  # 2026-12-17: NU8 activated while the orphan collectors ran a pre-NU8 build.
+  # Only running units count; each network is compared separately; a network
+  # whose units all agree does not alert even without a running live indexer.
+  - name: indexer build drift names the unit that differs from the live indexer
+    interval: 1m
+    input_series:
+      - series: 'zecblock_indexer_artifact_info{job="node",instance="10.77.0.1:9100",host="primary",unit="cipherscan-rust.service",sha256="aaaaaaaaaaaa",path="/root/cipherscan-rust-main-abc/cipherscan-indexer",network="mainnet",command="live"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_unit_running{job="node",instance="10.77.0.1:9100",host="primary",unit="cipherscan-rust.service"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_artifact_info{job="node",instance="10.77.0.1:9100",host="primary",unit="cipherscan-orphan-collector.service",sha256="bbbbbbbbbbbb",path="/opt/cipherscan-orphan-collector/cipherscan-indexer",network="mainnet",command="orphan-collect"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_unit_running{job="node",instance="10.77.0.1:9100",host="primary",unit="cipherscan-orphan-collector.service"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_artifact_info{job="node",instance="10.77.0.1:9100",host="primary",unit="cipherscan-observer-orphan-archive.service",sha256="aaaaaaaaaaaa",path="/opt/cipherscan-observer-orphan-archive/cipherscan-indexer",network="mainnet",command="archive-observer-orphans"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_unit_running{job="node",instance="10.77.0.1:9100",host="primary",unit="cipherscan-observer-orphan-archive.service"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_artifact_info{job="node",instance="10.77.0.2:9100",host="do-nyc3",unit="cipherscan-observer-collector.service",sha256="aaaaaaaaaaaa",path="/opt/cipherscan-orphan-collector/cipherscan-indexer",network="mainnet",command="orphan-collect"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_unit_running{job="node",instance="10.77.0.2:9100",host="do-nyc3",unit="cipherscan-observer-collector.service"}'
+        values: '1x60'
+      # The passive standby's indexer is stopped: its older build does not count.
+      - series: 'zecblock_indexer_artifact_info{job="node",instance="10.77.0.20:9100",host="standby",unit="cipherscan-rust.service",sha256="cccccccccccc",path="/root/cipherscan-rust-main-old/cipherscan-indexer",network="mainnet",command="live"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_unit_running{job="node",instance="10.77.0.20:9100",host="standby",unit="cipherscan-rust.service"}'
+        values: '0x60'
+      - series: 'zecblock_indexer_artifact_info{job="node",instance="10.77.0.21:9100",host="testnet",unit="cipherscan-orphan-collector.service",sha256="dddddddddddd",path="/opt/cipherscan-orphan-collector/cipherscan-indexer",network="testnet",command="orphan-collect"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_unit_running{job="node",instance="10.77.0.21:9100",host="testnet",unit="cipherscan-orphan-collector.service"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_artifact_info{job="node",instance="10.77.0.21:9100",host="testnet",unit="cipherscan-remote-collector@partner.service",sha256="dddddddddddd",path="/opt/cipherscan-remote-collector/cipherscan-indexer",network="testnet",command="orphan-collect"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_unit_running{job="node",instance="10.77.0.21:9100",host="testnet",unit="cipherscan-remote-collector@partner.service"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: IndexerArtifactDrift
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: IndexerArtifactDrift
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node, instance: "10.77.0.1:9100", host: primary, unit: cipherscan-orphan-collector.service, sha256: bbbbbbbbbbbb, path: /opt/cipherscan-orphan-collector/cipherscan-indexer, network: mainnet, command: orphan-collect}
+            exp_annotations:
+              title: "Indexer builds differ"
+              summary: "cipherscan-orphan-collector.service runs cipherscan-indexer build bbbbbbbbbbbb, which differs from the mainnet live indexer (cipherscan-rust.service on mainnet)."
+              impact: "A unit on another build may stop reading blocks at the next network upgrade, as the observer collectors did when NU8 activated."
+              action: "All units that run cipherscan-indexer must run the same build before a network upgrade. Install the live indexer's build on this server with deploy/deploy-indexer-artifact.py (try --dry-run first)."
+
+  - name: indexer build check that cannot read a unit warns
+    interval: 1m
+    input_series:
+      - series: 'zecblock_indexer_artifact_errors{job="node",instance="10.77.0.3:9100",host="do-sgp1"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_artifact_discovery_ok{job="node",instance="10.77.0.3:9100",host="do-sgp1"}'
+        values: '1x60'
+      - series: 'zecblock_indexer_artifact_errors{job="node",instance="10.77.0.4:9100",host="do-syd1"}'
+        values: '0x60'
+      - series: 'zecblock_indexer_artifact_discovery_ok{job="node",instance="10.77.0.4:9100",host="do-syd1"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: IndexerArtifactUnreadable
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: IndexerArtifactUnreadable
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node, instance: "10.77.0.3:9100", host: do-sgp1}
+            exp_annotations:
+              title: "Indexer build check blind"
+              summary: "The host health script could not list the indexer units or read the program file of one of them."
+              impact: "Monitoring cannot tell whether every indexer unit on this server runs the same build."
+              action: "On the server, run: python3 /opt/zecblock-monitor/bin/zecblock-host-textfile.py --stdout and check the zecblock_indexer_artifact_* lines."
+
+  - name: undecodable blocks saved by a collector page after 2 minutes
+    interval: 1m
+    input_series:
+      - series: 'zecblock_capture_undecoded_records{job="node",instance="10.77.0.2:9100",host="do-nyc3",journal="cipherscan-orphan-collector"}'
+        values: '0 0 3x10'
+      - series: 'zecblock_capture_undecoded_records{job="node",instance="10.77.0.2:9100",host="do-nyc3",journal="partner"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CaptureUndecodableBlocks
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CaptureUndecodableBlocks
+        exp_alerts:
+          - exp_labels: {severity: critical, job: node, instance: "10.77.0.2:9100", host: do-nyc3, journal: cipherscan-orphan-collector}
+            exp_annotations:
+              title: "Collector cannot read new blocks"
+              summary: "The cipherscan-orphan-collector collector has saved 3 blocks its build cannot parse, most likely because of a network upgrade."
+              impact: "Receipts are being preserved on disk, but they are not recorded until a build that decodes the new block format runs."
+              action: "Deploy a build that decodes the new format to all indexer units (deploy/deploy-indexer-artifact.py on each host), then restart the collectors to recover the saved blocks."
