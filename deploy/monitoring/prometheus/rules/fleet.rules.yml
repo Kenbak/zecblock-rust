@@ -392,17 +392,20 @@ groups:
           impact: "Competing (orphan) blocks seen only by the missing observers are not being recorded, so orphan-rate numbers will undercount."
           action: "Look for a shared cause first: the main server's database or WireGuard, then the individual collectors."
       - alert: CaptureObserverPendingRecords
-        # A backlog that is shrinking is a recovery, not a fault: fire only when the
-        # pending count has not gone down over 15 minutes (stuck, or growing faster
-        # than it drains). A full journal is caught by the JournalFilling alerts.
+        # A backlog that is shrinking is a recovery, not a fault: fire only while the
+        # pending count is at its 15-minute high (stuck, or growing faster than it
+        # drains). A delta over the window also fired while a replay burst drained
+        # (0 -> 1143 -> 433 still reads as "grew", 2026-12-17). A full journal is
+        # caught by the JournalFilling alerts.
         expr: >
           zecblock_capture_observer_pending_records > 0
-          and delta(zecblock_capture_observer_pending_records[15m]) >= 0
+          and zecblock_capture_observer_pending_records
+            >= max_over_time(zecblock_capture_observer_pending_records[15m])
         for: 10m
         labels: {severity: warning}
         annotations:
           title: "Observer data not reaching the database"
-          summary: "This observer has {{ $value }} saved records and the backlog has not shrunk for 25 minutes."
+          summary: "This observer has {{ $value }} saved records and the backlog has not shrunk in the last 25 minutes."
           impact: "Nothing is lost yet (they are saved locally), but they are not counted on the site."
           action: "Check the observer can reach the database over WireGuard (wg show) and that PostgreSQL accepts it."
       - alert: CaptureObserverJournalFilling
