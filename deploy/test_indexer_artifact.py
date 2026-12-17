@@ -257,5 +257,34 @@ class InstallFileTests(unittest.TestCase):
             self.assertEqual(deploy.main(['--artifact', artifact, '--sha256', 'd' * 64, '--dry-run']), 2)
 
 
+class RestartVerifyTest(unittest.TestCase):
+    def check(self, before, after):
+        states = iter([after])
+        calls = []
+        orig = (deploy.unit_state, deploy.run, deploy.time.sleep)
+        deploy.unit_state = lambda unit: next(states)
+        deploy.run = lambda cmd, **kw: calls.append(cmd)
+        deploy.time.sleep = lambda s: None
+        try:
+            return deploy.restart_and_verify(['u.service'], 0)['u.service'], calls
+        finally:
+            deploy.unit_state, deploy.run, deploy.time.sleep = orig
+
+    def test_unit_that_crashed_before_the_restart_is_healthy_after_it(self):
+        # systemd resets NRestarts on an explicit restart.
+        (ok, detail), calls = self.check('4', {'ActiveState': 'active', 'SubState': 'running', 'NRestarts': '0'})
+        self.assertTrue(ok, detail)
+        self.assertEqual(calls, [['systemctl', 'restart', '--no-block', 'u.service']])
+
+    def test_crash_loop_after_the_restart_fails(self):
+        (ok, _), _ = self.check('0', {'ActiveState': 'active', 'SubState': 'running', 'NRestarts': '2'})
+        self.assertFalse(ok)
+
+    def test_not_running_fails(self):
+        (ok, detail), _ = self.check('0', {'ActiveState': 'activating', 'SubState': 'auto-restart', 'NRestarts': '0'})
+        self.assertFalse(ok)
+        self.assertEqual(detail, 'activating/auto-restart')
+
+
 if __name__ == '__main__':
     unittest.main()
