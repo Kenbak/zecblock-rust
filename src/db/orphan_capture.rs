@@ -2180,32 +2180,23 @@ mod tests {
         }
     }
 
+    const DELIVERY_TEST_TABLES: &str = "CREATE TEMP TABLE blocks(height bigint PRIMARY KEY, hash text UNIQUE);
+            CREATE TEMP TABLE captured_blocks(hash text PRIMARY KEY,network text,height bigint,previous_block_hash text,timestamp bigint,first_seen_at timestamptz,miner_address text,coinbase_hex text,raw_block bytea,raw_pruned boolean DEFAULT false);
+            CREATE TEMP TABLE block_capture_observers(observer text PRIMARY KEY,network text,collection_started_at timestamptz DEFAULT now(),heartbeat_at timestamptz DEFAULT now(),stream_connected boolean,gaps bigint,pending_records integer,last_gap text,last_gap_at timestamptz);
+            CREATE TEMP TABLE block_capture_receipts(observer text, hash text REFERENCES captured_blocks(hash),received_at timestamptz,receipt_session text,receipt_order bigint,PRIMARY KEY(observer,hash));
+            INSERT INTO blocks VALUES (0,'00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08')";
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn database_delivery_recovers_deduplicates_and_reclaims_only_acknowledged_files() {
         let url = std::env::var("DATABASE_URL").expect("disposable DATABASE_URL required");
         let path = directory();
         // A failed delivery closes its connection (it may be left mid-transaction),
-        // so this test's tables live in their own schema, not in session-local
-        // temp tables, and every new connection is pointed at that schema.
-        let schema = format!("capture_test_{}", std::process::id());
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .unwrap();
-        sqlx::raw_sql(&format!(
-            "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
-        ))
-        .execute(&admin)
-        .await
-        .unwrap();
-        let search_path = schema.clone();
+        // so the session-local tables are created on every new connection.
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .after_connect(move |conn, _| {
-                let sql = format!("SET search_path TO {search_path}");
+            .after_connect(|conn, _| {
                 Box::pin(async move {
-                    sqlx::Executor::execute(conn, sql.as_str())
+                    sqlx::Executor::execute(conn, DELIVERY_TEST_TABLES)
                         .await
                         .map(|_| ())
                 })
@@ -2213,12 +2204,6 @@ mod tests {
             .connect(&url)
             .await
             .unwrap();
-        sqlx::raw_sql("CREATE TABLE blocks(height bigint PRIMARY KEY, hash text UNIQUE);
-            CREATE TABLE captured_blocks(hash text PRIMARY KEY,network text,height bigint,previous_block_hash text,timestamp bigint,first_seen_at timestamptz,miner_address text,coinbase_hex text,raw_block bytea,raw_pruned boolean DEFAULT false);
-            CREATE TABLE block_capture_observers(observer text PRIMARY KEY,network text,collection_started_at timestamptz DEFAULT now(),heartbeat_at timestamptz DEFAULT now(),stream_connected boolean,gaps bigint,pending_records integer,last_gap text,last_gap_at timestamptz);
-            CREATE TABLE block_capture_receipts(observer text, hash text REFERENCES captured_blocks(hash),received_at timestamptz,receipt_session text,receipt_order bigint,PRIMARY KEY(observer,hash));
-            INSERT INTO blocks VALUES (0,'00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08')")
-            .execute(&pool).await.unwrap();
         let sink = DatabaseSink {
             pool,
             observer: "test-observer".into(),
@@ -2240,10 +2225,15 @@ mod tests {
         assert_eq!(journal.records.len(), 1);
         drop(journal);
         let mut journal = Journal::open(&path, "mainnet", DEFAULT_JOURNAL_BYTES).unwrap();
-        sqlx::query("ALTER TABLE captured_blocks DROP CONSTRAINT simulate_unavailable")
-            .execute(&sink.pool)
-            .await
-            .unwrap();
+        // The failed delivery's connection was discarded, not reused: the next
+        // connection is a fresh session without the simulated fault.
+        let fault: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_constraint WHERE conname = 'simulate_unavailable'",
+        )
+        .fetch_one(&sink.pool)
+        .await
+        .unwrap();
+        assert_eq!(fault, 0);
         sink.flush(&mut journal, MAX_FLUSH_BATCH).await.unwrap();
         assert!(journal.records.is_empty());
         assert_eq!(journal.bytes, 0);
@@ -2320,10 +2310,6 @@ mod tests {
         );
         sink.pool.close().await;
         std::fs::remove_dir_all(path).unwrap();
-        sqlx::raw_sql(&format!("DROP SCHEMA {schema} CASCADE"))
-            .execute(&admin)
-            .await
-            .unwrap();
     }
 
     #[test]
