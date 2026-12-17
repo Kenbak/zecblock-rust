@@ -117,6 +117,38 @@ const FULL_SUMMARY_MISMATCHES: &str = r#"
           END
 "#;
 
+/// Summaries of addresses with movement in the range ($1..=$2) that differ
+/// from their full movement history. A block applied twice through the
+/// relative delta writer keeps `balance = total_received - total_sent`, so
+/// only this comparison sees it: the 2026-07-16 mainnet rebuild resumed from
+/// 100-block checkpoints and applied heights 13,601-13,606 and 14,301-14,367
+/// twice through that writer, inflating 9,096 summaries; the 2026-08-14
+/// cutover window recomputed 6,540 of them and 2,555 stayed inflated by a net
+/// 756.757 ZEC. The full history of each touched address is read, so wide
+/// ranges with busy addresses take longer.
+const RANGE_LEDGER_MISMATCHES: &str = r#"
+    SELECT COUNT(*) FROM (
+      SELECT DISTINCT address FROM address_transactions
+      WHERE block_height BETWEEN $1 AND $2
+    ) touched
+    CROSS JOIN LATERAL (
+      SELECT SUM(value_out)-SUM(value_in) balance,
+             SUM(value_out) received,SUM(value_in) sent,
+             COUNT(DISTINCT txid)::bigint tx_count,
+             MIN(block_time) first_seen,MAX(block_time) last_seen
+      FROM address_transactions activity
+      WHERE activity.address=touched.address
+    ) expected
+    LEFT JOIN addresses summary ON summary.address=touched.address
+    WHERE summary.address IS NULL
+       OR summary.balance IS DISTINCT FROM expected.balance
+       OR summary.total_received IS DISTINCT FROM expected.received
+       OR summary.total_sent IS DISTINCT FROM expected.sent
+       OR summary.tx_count::bigint IS DISTINCT FROM expected.tx_count
+       OR summary.first_seen IS DISTINCT FROM expected.first_seen
+       OR summary.last_seen IS DISTINCT FROM expected.last_seen
+"#;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum IntegrityPhase {
     Audit,
@@ -133,6 +165,7 @@ pub(crate) struct AuditReport {
     negative_summaries: i64,
     algebra_mismatches: i64,
     pub(crate) orphan_activity: i64,
+    pub(crate) ledger_mismatches: i64,
 }
 
 impl AuditReport {
@@ -145,6 +178,7 @@ impl AuditReport {
             + self.negative_summaries
             + self.algebra_mismatches
             + self.orphan_activity
+            + self.ledger_mismatches
     }
 }
 
@@ -329,6 +363,13 @@ pub(crate) async fn audit(
     .await
     .map_err(|error| format!("summary audit failed: {error}"))?;
 
+    let ledger_mismatches: i64 = sqlx::query_scalar(RANGE_LEDGER_MISMATCHES)
+        .bind(from as i32)
+        .bind(to as i32)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| format!("summary ledger audit failed: {error}"))?;
+
     let report = AuditReport {
         missing_exposures: script.get("missing_exposures"),
         addressed_direct_scripts: script.get("addressed_direct_scripts"),
@@ -338,6 +379,7 @@ pub(crate) async fn audit(
         negative_summaries: summaries.get("negative_summaries"),
         algebra_mismatches: summaries.get("algebra_mismatches"),
         orphan_activity,
+        ledger_mismatches,
     };
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(report)
@@ -347,7 +389,8 @@ fn print_report(from: u32, to: u32, report: AuditReport) {
     println!(
         "integrity range={from}..={to} missing_exposures={} addressed_direct_scripts={} \
          unresolved_prevouts={} prevout_mismatches={} spent_mismatches={} \
-         negative_summaries={} algebra_mismatches={} orphan_activity={}",
+         negative_summaries={} algebra_mismatches={} orphan_activity={} \
+         ledger_mismatches={}",
         report.missing_exposures,
         report.addressed_direct_scripts,
         report.unresolved_prevouts,
@@ -356,6 +399,7 @@ fn print_report(from: u32, to: u32, report: AuditReport) {
         report.negative_summaries,
         report.algebra_mismatches,
         report.orphan_activity,
+        report.ledger_mismatches,
     );
 }
 

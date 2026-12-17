@@ -2032,3 +2032,54 @@ async fn integrity_repair_records_committed_check_outcomes() {
 
     cleanup(&pool, from, to, &[&owner]).await;
 }
+
+/// A block applied twice through the relative delta writer (the 2026-07-16
+/// rebuild resumed from 100-block checkpoints with that writer) keeps
+/// `balance = total_received - total_sent`, so only the ledger comparison
+/// detects it. Repairing the range's summaries restores the ledger values.
+#[tokio::test]
+async fn integrity_audit_detects_doubled_summary_and_range_repair_fixes_it() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (90_001_300u32, 90_001_300u32);
+    let owner = "tTEST9doubledowner0000000000000000a".to_string();
+    cleanup(&pool, from, to, &[&owner]).await;
+    let txid = format!("{:0<64}", "d1");
+    let block = format!("{:0>64}", "d1");
+
+    let fund = coinbase_to(txid, from, &block, vec![(owner.clone(), 100)]);
+    w.batch_insert_with_header_and_flows(from, &block, 1_700_400_000, &[fund], &[], &header(1))
+        .await
+        .unwrap();
+    let clean = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(clean.ledger_mismatches, 0);
+
+    // The old writer's second application of the same block.
+    sqlx::query(
+        "UPDATE addresses SET balance = balance + 100, total_received = total_received + 100, \
+         tx_count = tx_count + 1 WHERE address = $1",
+    )
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(before.ledger_mismatches, 1);
+
+    let outcome = crate::commands::integrity::repair(&pool, from, to, true, 5_000, 60_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(outcome.failure(), None);
+    let after = crate::commands::integrity::audit(&pool, from, to, 5_000, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(after.ledger_mismatches, 0);
+    assert_eq!(address_row(&pool, &owner).await.unwrap(), (100, 100, 0, 1));
+
+    cleanup(&pool, from, to, &[&owner]).await;
+}
