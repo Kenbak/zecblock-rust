@@ -240,16 +240,18 @@ def install_file(artifact, path, old_sha, target_sha):
 
 def restart_and_verify(units, settle):
     """Restart units; return {unit: (ok, detail)} after they have had `settle` seconds."""
-    before = {}
+    # An explicit restart resets systemd's NRestarts to 0, so any automatic
+    # restart (a crash loop) since ours shows as a non-zero count. Comparing with
+    # the count before reported a healthy unit that had crashed in the past as
+    # failed (testnet collector, 2026-12-17).
     for unit in units:
-        before[unit] = unit_state(unit).get('NRestarts', '0')
         run(['systemctl', 'restart', '--no-block', unit])
     time.sleep(settle)
     results = {}
     for unit in units:
         s = unit_state(unit)
         ok = s.get('ActiveState') == 'active' and s.get('SubState') == 'running' \
-            and s.get('NRestarts', '0') == before[unit]
+            and s.get('NRestarts', '0') == '0'
         results[unit] = (ok, f"{s.get('ActiveState', '?')}/{s.get('SubState', '?')}")
     return results
 
