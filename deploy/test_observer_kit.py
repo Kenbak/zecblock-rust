@@ -34,6 +34,12 @@ class ObserverKitTest(unittest.TestCase):
         self.assertIn('NOSUPERUSER', sql)
         self.assertIn('ON captured_blocks, block_capture_observers, block_capture_receipts, block_capture_audit_misses', sql)
         self.assertNotIn('transactions', sql)
+        self.assertIn('ON mempool_observer_sessions, mempool_receipts TO zecblock_capture_do_nyc3', sql)
+
+    def test_partner_roles_never_get_mempool_tables(self):
+        sql = role.role_sql('zecblock_capture_ext_sin', 'zcash_explorer_mainnet', PW)
+        self.assertIn('ON captured_blocks', sql)
+        self.assertNotIn('mempool', sql)
 
     def test_env_points_at_wireguard_hub_and_loopback_node(self):
         env = install.build_env('mainnet', 'do-sgp1', PW)

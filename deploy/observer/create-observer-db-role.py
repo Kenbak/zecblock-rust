@@ -27,13 +27,17 @@ def validate(network, observer, wg_ip):
 def role_sql(role, db, password):
     # role/db come only from validate(); the password is hex.
     assert re.fullmatch(r'[a-z0-9_]{1,63}', role) and re.fullmatch(r'[0-9a-f]{64}', password)
+    # Mempool recording (migration 063) runs only on observers ZecBlock
+    # operates; partner roles (zecblock_capture_ext_*) never get these tables.
+    mempool = '' if role.startswith('zecblock_capture_ext_') else (
+        f'GRANT SELECT, INSERT, UPDATE ON mempool_observer_sessions, mempool_receipts TO {role};\n')
     return f"""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{role}') THEN CREATE ROLE {role} LOGIN; END IF; END $$;
 ALTER ROLE {role} WITH PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 4;
 GRANT CONNECT ON DATABASE {db} TO {role};
 GRANT USAGE ON SCHEMA public TO {role};
 GRANT SELECT ON blocks, block_subsidy_allocations TO {role};
 GRANT SELECT, INSERT, UPDATE ON captured_blocks, block_capture_observers, block_capture_receipts, block_capture_audit_misses TO {role};
-ALTER ROLE {role} SET statement_timeout='5s';
+{mempool}ALTER ROLE {role} SET statement_timeout='5s';
 ALTER ROLE {role} SET lock_timeout='500ms';
 """
 
