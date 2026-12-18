@@ -34,6 +34,38 @@ class ObserverKitTest(unittest.TestCase):
         self.assertIn('NOSUPERUSER', sql)
         self.assertIn('ON captured_blocks, block_capture_observers, block_capture_receipts, block_capture_audit_misses', sql)
         self.assertNotIn('transactions', sql)
+        self.assertIn('ON mempool_observer_sessions, mempool_receipts TO zecblock_capture_do_nyc3', sql)
+
+    def test_partner_roles_never_get_mempool_tables(self):
+        sql = role.role_sql('zecblock_capture_ext_sin', 'zcash_explorer_mainnet', PW)
+        self.assertIn('ON captured_blocks', sql)
+        self.assertNotIn('mempool', sql)
+
+    def test_own_roles_require_migration_063_before_credentials_change(self):
+        sql = role.role_sql('zecblock_capture_do_nyc3', 'zcash_explorer_mainnet', PW)
+        check = sql.index("to_regclass('public.mempool_receipts') IS NULL")
+        self.assertLess(check, sql.index('ALTER ROLE'))
+        self.assertLess(check, sql.index('CREATE ROLE'))
+        self.assertIn('RAISE EXCEPTION', sql)
+        partner = role.role_sql('zecblock_capture_ext_sin', 'zcash_explorer_mainnet', PW)
+        self.assertNotIn('to_regclass', partner)
+
+    def test_role_setup_runs_in_one_transaction(self):
+        from unittest import mock
+        calls = []
+
+        def fake_run(args, **kw):
+            calls.append((args, kw['input']))
+            return mock.Mock(returncode=3)
+
+        with mock.patch.object(role.subprocess, 'run', fake_run), \
+                mock.patch.object(role.pathlib.Path, 'exists', return_value=False):
+            with self.assertRaises(SystemExit):
+                role.main(['mainnet', 'do-nyc3', '10.77.0.2'])
+        args, sql = calls[0]
+        self.assertIn('--single-transaction', args)
+        self.assertIn('ON_ERROR_STOP=1', args)
+        self.assertNotIn('BEGIN;', sql)  # psql wraps it; no nested transaction
 
     def test_env_points_at_wireguard_hub_and_loopback_node(self):
         env = install.build_env('mainnet', 'do-sgp1', PW)
@@ -48,6 +80,21 @@ class ObserverKitTest(unittest.TestCase):
         self.assertIn('--observer ${OBSERVER}', unit)
         self.assertIn('Requires=wg-quick@wg0.service', unit)
         self.assertIn('User=zakura', unit)
+
+    def test_mempool_recorder_units_are_separate_from_the_collector(self):
+        for unit_path, observer in ((HERE / 'zecblock-mempool-recorder.service', '${OBSERVER}'),
+                                    (HERE.parent / 'zecblock-mempool-recorder.service', 'local-node')):
+            unit = unit_path.read_text()
+            self.assertIn(f'mempool-record --observer {observer}', unit)
+            self.assertIn('EnvironmentFile=/etc/cipherscan/orphan-collector.env', unit)
+            deps = [line for line in unit.splitlines()
+                    if line.split('=')[0] in ('After', 'Requires', 'Wants', 'BindsTo', 'PartOf', 'Requisite')]
+            self.assertFalse(any('collector' in line for line in deps), deps)
+            self.assertIn('CapabilityBoundingSet=\n', unit)
+            self.assertIn('ProtectSystem=strict', unit)
+        regional = (HERE / 'zecblock-mempool-recorder.service').read_text()
+        self.assertIn('User=zakura', regional)
+        self.assertIn('Requires=wg-quick@wg0.service', regional)
 
     def test_cloud_init_security_baseline(self):
         ci = (HERE / 'cloud-init.yaml').read_text()
