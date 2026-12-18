@@ -8,5 +8,3 @@
   labels: {service: "API", network: mainnet, kind: deep, module: http_deep}
 - targets: ['https://api.testnet.zecblock.com/health/deep']
   labels: {service: "Testnet API", network: testnet, kind: deep, module: http_deep}
-- targets: ['https://api.bonsai-testnet.zecblock.com/health/deep']
-  labels: {service: "Bonsai API", network: bonsai-testnet, kind: deep, module: http_deep}
