@@ -14,7 +14,3 @@
   labels: {service: "Crosslink website", network: crosslink, kind: site, module: http_edge, importance: warning}
 - targets: ['https://api.crosslink.zecblock.com/health']
   labels: {service: "Crosslink API", network: crosslink, kind: api, module: http_200, importance: warning}
-- targets: ['https://bonsai-testnet.zecblock.com/']
-  labels: {service: "Bonsai website", network: bonsai-testnet, kind: site, module: http_200, importance: warning}
-- targets: ['https://api.bonsai-testnet.zecblock.com/health']
-  labels: {service: "Bonsai API", network: bonsai-testnet, kind: api, module: http_200, importance: warning}
