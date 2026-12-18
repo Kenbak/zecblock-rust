@@ -49,6 +49,21 @@ class ObserverKitTest(unittest.TestCase):
         self.assertIn('Requires=wg-quick@wg0.service', unit)
         self.assertIn('User=zakura', unit)
 
+    def test_mempool_recorder_units_are_separate_from_the_collector(self):
+        for unit_path, observer in ((HERE / 'zecblock-mempool-recorder.service', '${OBSERVER}'),
+                                    (HERE.parent / 'zecblock-mempool-recorder.service', 'local-node')):
+            unit = unit_path.read_text()
+            self.assertIn(f'mempool-record --observer {observer}', unit)
+            self.assertIn('EnvironmentFile=/etc/cipherscan/orphan-collector.env', unit)
+            deps = [line for line in unit.splitlines()
+                    if line.split('=')[0] in ('After', 'Requires', 'Wants', 'BindsTo', 'PartOf', 'Requisite')]
+            self.assertFalse(any('collector' in line for line in deps), deps)
+            self.assertIn('CapabilityBoundingSet=\n', unit)
+            self.assertIn('ProtectSystem=strict', unit)
+        regional = (HERE / 'zecblock-mempool-recorder.service').read_text()
+        self.assertIn('User=zakura', regional)
+        self.assertIn('Requires=wg-quick@wg0.service', regional)
+
     def test_cloud_init_security_baseline(self):
         ci = (HERE / 'cloud-init.yaml').read_text()
         self.assertTrue(ci.startswith('#cloud-config'))

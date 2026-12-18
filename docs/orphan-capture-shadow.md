@@ -189,3 +189,50 @@ collector's, with `/etc/cipherscan/observer-orphan-archive.env` (0600) holding
 `DATABASE_URL` and `NETWORK`. Its DB login needs SELECT on blocks, orphaned_blocks,
 transaction_outputs, orphaned_transaction_outputs, captured_blocks, and
 SELECT/INSERT/UPDATE/DELETE on the four `observer_orphan_*` tables.
+
+## Mempool arrival recorder
+
+`mempool-record --observer <name>` records when this observer first received
+each mempool transaction (migration **063_mempool_waits.sql**), for historical
+confirmation waits computed by the explorer. It writes only
+`mempool_observer_sessions` and `mempool_receipts`.
+
+- Run it as its own unit, `deploy/zecblock-mempool-recorder.service` on the
+  primary or `deploy/observer/zecblock-mempool-recorder.service` on a regional
+  observer, beside (never inside or dependent on) the block collector, so a
+  failure in one cannot stop the other. It reuses the collector's binary and
+  env file (`ZEBRA_GRPC_URL`, `ZEBRA_RPC_*`, `DATABASE_URL`, `NETWORK`).
+- ZecBlock-operated nodes only (`local-node`, `do-nyc3`, `do-sgp1`, `do-syd1`).
+  Partner observers never record mempool data; names starting with `ext-` are
+  refused, and migration 063 does not grant `zecblock_capture_ext_*` roles.
+- `--observer` must equal the host's collector `--observer`: waits join
+  receipts to `block_capture_receipts.observer`.
+- The capture role needs SELECT/INSERT/UPDATE on the two tables (granted by
+  migration 063 to `zecblock_capture*` roles that exist when it runs; grant it
+  to roles created later). The recorder holds one more connection on that role.
+
+Each session subscribes to MempoolChange and ChainTipChange first, then reads
+`getrawmempool` and `getblockcount`. Transactions in that snapshot that the
+stream did not already deliver become `snapshot` receipts at the reconcile
+time (their arrival is unknown); events received meanwhile are applied after
+it as `stream` receipts with their own receipt times. Every event is
+timestamped when it arrives, before any RPC or database work, and carries the
+tip height and the size of this observer's mempool view at that moment (unknown
+for events received during the snapshot). The view is re-read from the node
+every five minutes; drift is logged and corrected.
+
+A separate writer task upserts receipts every two seconds in one statement
+with the session heartbeat. A receipt's first time never moves later, a
+snapshot never replaces a stream receipt, and a stream receipt later than an
+existing snapshot keeps the snapshot. A transaction added again after a
+removal increments `readmissions` and clears `removed_at`/`removal`.
+
+Coverage is `started_at` to `coalesce(ended_at, heartbeat_at)`. The heartbeat
+only advances to a time once every event received before it is committed. A
+session ends with `shutdown` (SIGTERM, after a final flush), `stream_error` or
+`stream_closed` (ended at the last message received: Zakura drops events of a
+lagging stream before closing it), or `overflow` (50,000 uncommitted events,
+for example during a database outage). The reader never waits on PostgreSQL;
+after an overflow it waits until the writer has caught up, then starts a new
+session with a fresh snapshot. Stream failures reconnect with backoff (1 s to
+60 s), each as a new session. Retention belongs to the explorer.
