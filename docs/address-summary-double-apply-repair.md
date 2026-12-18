@@ -1,8 +1,10 @@
 # Address summary double-apply repair
 
-Status (2026-12-17): diagnosis complete and audit check added; **no repair
-has been run on any production host**. Running the repair requires the
-product owner's explicit go-ahead.
+Status (2026-12-18): repaired on mainnet with the SQL below at 11:58:17 UTC.
+2,555 rows changed, net balance −75,675,716,527 zat. In-transaction checks
+found no negative balances and no ledger mismatches; a full-table ledger
+comparison afterwards found 0 mismatches. Pre-repair rows are kept in
+`ops_addresses_backup_20261217`.
 
 ## Defect
 
@@ -89,6 +91,8 @@ exactly the expected rows change.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '10min';
+-- addresses.updated_at is UTC (the indexer's sqlx sessions use UTC); psql may not.
+SET LOCAL TimeZone = 'UTC';
 -- PostgresWriter::BLOCK_WRITE_LOCK (0x4349_5048_4552), exclusive form.
 SELECT pg_advisory_xact_lock(73982158587218);
 
