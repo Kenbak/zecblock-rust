@@ -54,7 +54,18 @@ pub const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const VIEW_RESYNC_INTERVAL: Duration = Duration::from_secs(300);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
-const SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(10);
+const MAX_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Weight (messages plus receipt operations) of the first committed prefix.
+const INITIAL_CHUNK: usize = 2_000;
+const MAX_CHUNK: usize = 20_000;
+/// Total time for shutdown work after the signal, under the units'
+/// `TimeoutStopSec=20`.
+pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(12);
+/// Deadline for connecting and subscribing both streams.
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Session starts not yet committed before the reader stops reconnecting,
+/// so a long database outage cannot queue a session per reconnect.
+pub const MAX_QUEUED_SESSIONS: usize = 4;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A session that lasted this long resets the reconnect backoff.
 const HEALTHY_SESSION: Duration = Duration::from_secs(60);
@@ -175,12 +186,7 @@ pub enum Op {
 pub struct Summary {
     /// Earliest winning receipt in the batch; `None` when it only removed.
     pub arrival: Option<Arrival>,
-    /// The batch began with a receipt (counts as a readmission when the
-    /// stored row was removed).
-    pub first_op_add: bool,
-    /// Receipts that followed a removal within the batch.
-    pub readds: i32,
-    /// Removal state after the batch.
+    /// Removal state after the batch. A receipt after a removal clears it.
     pub removed: Option<(i64, Removal)>,
 }
 
@@ -189,14 +195,10 @@ impl Summary {
         match op {
             Op::Add(arrival) => Self {
                 arrival: Some(arrival.clone()),
-                first_op_add: true,
-                readds: 0,
                 removed: None,
             },
             Op::Remove { at_ms, removal } => Self {
                 arrival: None,
-                first_op_add: false,
-                readds: 0,
                 removed: Some((*at_ms, *removal)),
             },
         }
@@ -205,9 +207,7 @@ impl Summary {
     pub fn apply(&mut self, op: &Op) {
         match op {
             Op::Add(arrival) => {
-                if self.removed.take().is_some() {
-                    self.readds = self.readds.saturating_add(1);
-                }
+                self.removed = None;
                 match &self.arrival {
                     Some(old) if !arrival_wins(old, arrival) => {}
                     _ => self.arrival = Some(arrival.clone()),
@@ -221,10 +221,13 @@ impl Summary {
 /// Messages from the reader to the writer, in receipt order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
+    /// A session with its reconciled snapshot and buffered stream receipts.
+    /// One message, so the session is never committed without them.
     Start {
         session_id: String,
         started_at_ms: i64,
         snapshot_count: i32,
+        ops: Vec<(String, Op)>,
     },
     Op {
         txid: String,
@@ -238,6 +241,22 @@ pub enum Msg {
         at_ms: i64,
         reason: &'static str,
     },
+}
+
+impl Msg {
+    /// Receipt operations carried, counted against the queue bound.
+    pub fn ops(&self) -> usize {
+        match self {
+            Msg::Start { ops, .. } => ops.len(),
+            Msg::Op { .. } => 1,
+            Msg::Tick { .. } | Msg::End { .. } => 0,
+        }
+    }
+
+    /// Size used to bound one committed prefix.
+    fn weight(&self) -> usize {
+        1 + self.ops()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -256,6 +275,8 @@ struct QueueInner {
     msgs: VecDeque<Msg>,
     /// Ops enqueued and not yet committed (including the writer's batch).
     uncommitted: usize,
+    /// Session starts enqueued and not yet committed.
+    sessions: usize,
 }
 
 impl Queue {
@@ -273,21 +294,44 @@ impl Queue {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Enqueue `ops` all-or-nothing.
-    pub fn push_ops(&self, ops: Vec<(String, Op)>) -> Result<(), QueueFull> {
+    /// Enqueue one live receipt operation.
+    pub fn push_op(&self, txid: String, op: Op) -> Result<(), QueueFull> {
+        let mut inner = self.lock();
+        if inner.uncommitted >= self.capacity {
+            return Err(QueueFull);
+        }
+        inner.uncommitted += 1;
+        inner.msgs.push_back(Msg::Op { txid, op });
+        Ok(())
+    }
+
+    /// Enqueue a session start with its reconciled operations, all-or-nothing
+    /// under one lock (capacity check included).
+    pub fn push_session(
+        &self,
+        session_id: String,
+        started_at_ms: i64,
+        snapshot_count: i32,
+        ops: Vec<(String, Op)>,
+    ) -> Result<(), QueueFull> {
         let mut inner = self.lock();
         if inner.uncommitted.saturating_add(ops.len()) > self.capacity {
             return Err(QueueFull);
         }
         inner.uncommitted += ops.len();
-        inner
-            .msgs
-            .extend(ops.into_iter().map(|(txid, op)| Msg::Op { txid, op }));
+        inner.sessions += 1;
+        inner.msgs.push_back(Msg::Start {
+            session_id,
+            started_at_ms,
+            snapshot_count,
+            ops,
+        });
         Ok(())
     }
 
-    /// Control messages are not bounded by capacity; consecutive ticks coalesce.
+    /// Ticks and ends are not bounded by capacity; consecutive ticks coalesce.
     pub fn push_control(&self, msg: Msg) {
+        debug_assert!(matches!(msg, Msg::Tick { .. } | Msg::End { .. }));
         let mut inner = self.lock();
         if let (Msg::Tick { at_ms }, Some(Msg::Tick { at_ms: last })) =
             (&msg, inner.msgs.back_mut())
@@ -302,9 +346,10 @@ impl Queue {
         self.lock().msgs.drain(..).collect()
     }
 
-    pub fn committed(&self, ops: usize) {
+    pub fn committed(&self, ops: usize, sessions: usize) {
         let mut inner = self.lock();
         inner.uncommitted = inner.uncommitted.saturating_sub(ops);
+        inner.sessions = inner.sessions.saturating_sub(sessions);
         drop(inner);
         self.drained.notify_waiters();
     }
@@ -313,13 +358,17 @@ impl Queue {
         self.lock().uncommitted
     }
 
+    pub fn queued_sessions(&self) -> usize {
+        self.lock().sessions
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
     pub fn is_idle(&self) -> bool {
         let inner = self.lock();
-        inner.msgs.is_empty() && inner.uncommitted == 0
+        inner.msgs.is_empty() && inner.uncommitted == 0 && inner.sessions == 0
     }
 }
 
@@ -333,6 +382,20 @@ pub fn extend_coalescing(pending: &mut Vec<Msg>, incoming: Vec<Msg>) {
         }
         pending.push(msg);
     }
+}
+
+/// Length of the ordered prefix of `pending` to commit next: messages up to
+/// `budget` total weight, at least one (a session start is never split from
+/// its reconciled operations).
+pub fn prefix_len(pending: &[Msg], budget: usize) -> usize {
+    let mut weight = 0usize;
+    for (i, msg) in pending.iter().enumerate() {
+        weight = weight.saturating_add(msg.weight());
+        if weight > budget {
+            return i.max(1);
+        }
+    }
+    pending.len()
 }
 
 /// Receipts of one session in one batch.
@@ -352,12 +415,28 @@ pub struct SessionInfo {
     pub snapshot_count: i32,
 }
 
+type OpenSegment = (Segment, HashMap<String, usize>);
+
+fn apply_op(open: &mut Option<OpenSegment>, txid: &str, op: &Op) {
+    let Some((segment, index)) = open.as_mut() else {
+        tracing::warn!("mempool receipt outside a session dropped");
+        return;
+    };
+    match index.get(txid) {
+        Some(&i) => segment.rows[i].1.apply(op),
+        None => {
+            index.insert(txid.to_owned(), segment.rows.len());
+            segment.rows.push((txid.to_owned(), Summary::new(op)));
+        }
+    }
+}
+
 /// Group a batch into per-session segments. `current` is the open session
 /// carried over from earlier batches and is updated to the batch's last
 /// open session (or `None` after an `End`).
 pub fn build_segments(msgs: &[Msg], current: &mut Option<SessionInfo>) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
-    let mut open: Option<(Segment, HashMap<String, usize>)> = current.clone().map(|session| {
+    let mut open: Option<OpenSegment> = current.clone().map(|session| {
         (
             Segment {
                 heartbeat_ms: session.started_at_ms,
@@ -368,20 +447,17 @@ pub fn build_segments(msgs: &[Msg], current: &mut Option<SessionInfo>) -> Vec<Se
             HashMap::new(),
         )
     });
-    let close = |open: &mut Option<(Segment, HashMap<String, usize>)>,
-                 segments: &mut Vec<Segment>| {
-        if let Some((segment, _)) = open.take() {
-            segments.push(segment);
-        }
-    };
     for msg in msgs {
         match msg {
             Msg::Start {
                 session_id,
                 started_at_ms,
                 snapshot_count,
+                ops,
             } => {
-                close(&mut open, &mut segments);
+                if let Some((segment, _)) = open.take() {
+                    segments.push(segment);
+                }
                 open = Some((
                     Segment {
                         session: SessionInfo {
@@ -395,20 +471,11 @@ pub fn build_segments(msgs: &[Msg], current: &mut Option<SessionInfo>) -> Vec<Se
                     },
                     HashMap::new(),
                 ));
-            }
-            Msg::Op { txid, op } => {
-                let Some((segment, index)) = open.as_mut() else {
-                    tracing::warn!("mempool receipt outside a session dropped");
-                    continue;
-                };
-                match index.get(txid) {
-                    Some(&i) => segment.rows[i].1.apply(op),
-                    None => {
-                        index.insert(txid.clone(), segment.rows.len());
-                        segment.rows.push((txid.clone(), Summary::new(op)));
-                    }
+                for (txid, op) in ops {
+                    apply_op(&mut open, txid, op);
                 }
             }
+            Msg::Op { txid, op } => apply_op(&mut open, txid, op),
             Msg::Tick { at_ms } => {
                 if let Some((segment, _)) = open.as_mut() {
                     segment.heartbeat_ms = segment.heartbeat_ms.max(*at_ms);
@@ -424,49 +491,46 @@ pub fn build_segments(msgs: &[Msg], current: &mut Option<SessionInfo>) -> Vec<Se
         }
     }
     *current = open.as_ref().map(|(segment, _)| segment.session.clone());
-    close(&mut open, &mut segments);
+    if let Some((segment, _)) = open.take() {
+        segments.push(segment);
+    }
     segments
 }
 
 /// One statement: the session row, receipt upserts and removal updates.
-/// `$13..$17` describe the session; heartbeat and end only ever move the
-/// row forward (`GREATEST`/`COALESCE`).
+/// `$11..$15` describe the session; heartbeat and end only ever move the
+/// row forward (`GREATEST`/`COALESCE`). Every clause is idempotent, so a
+/// batch whose commit acknowledgement was lost can be written again.
 pub const UPSERT_SQL: &str = r#"
 WITH u AS (
     SELECT * FROM UNNEST($4::text[], $5::bigint[], $6::text[], $7::bigint[], $8::int4[],
-                         $9::int4[], $10::bool[], $11::bigint[], $12::text[])
-        AS u(txid, first_ms, source, tip, cnt, readds, first_add, removed_ms, removal)
+                         $9::bigint[], $10::text[])
+        AS u(txid, first_ms, source, tip, cnt, removed_ms, removal)
 ),
 sess AS (
     INSERT INTO mempool_observer_sessions AS s
         (observer, session_id, network, started_at, heartbeat_at, ended_at, end_reason, snapshot_count)
     VALUES ($1, $3, $2,
+            timestamptz 'epoch' + $11::bigint * interval '1 millisecond',
+            timestamptz 'epoch' + $12::bigint * interval '1 millisecond',
             timestamptz 'epoch' + $13::bigint * interval '1 millisecond',
-            timestamptz 'epoch' + $14::bigint * interval '1 millisecond',
-            timestamptz 'epoch' + $15::bigint * interval '1 millisecond',
-            $16::text, $17::int4)
+            $14::text, $15::int4)
     ON CONFLICT (observer, session_id) DO UPDATE SET
         heartbeat_at = GREATEST(s.heartbeat_at, EXCLUDED.heartbeat_at),
         ended_at = COALESCE(s.ended_at, EXCLUDED.ended_at),
         end_reason = COALESCE(s.end_reason, EXCLUDED.end_reason)
     RETURNING 1
 ),
-prior AS (
-    SELECT r.txid, r.removed_at IS NOT NULL AS was_removed
-    FROM mempool_receipts r JOIN u ON u.txid = r.txid
-    WHERE r.observer = $1
-),
 upserted AS (
     INSERT INTO mempool_receipts AS r
         (observer, txid, network, session_id, first_received_at, source, arrival_tip_height,
-         mempool_count, removed_at, removal, readmissions)
+         mempool_count, removed_at, removal)
     SELECT $1, u.txid, $2, $3,
            timestamptz 'epoch' + u.first_ms * interval '1 millisecond',
            u.source, u.tip, u.cnt,
            timestamptz 'epoch' + u.removed_ms * interval '1 millisecond',
-           u.removal,
-           u.readds + CASE WHEN u.first_add AND COALESCE(p.was_removed, false) THEN 1 ELSE 0 END
-    FROM u LEFT JOIN prior p ON p.txid = u.txid
+           u.removal
+    FROM u
     WHERE u.first_ms IS NOT NULL
     ON CONFLICT (observer, txid) DO UPDATE SET
         first_received_at = CASE WHEN EXCLUDED.first_received_at < r.first_received_at
@@ -485,8 +549,7 @@ upserted AS (
                               AND (r.source = 'snapshot' OR EXCLUDED.source = 'stream')
                              THEN EXCLUDED.mempool_count ELSE r.mempool_count END,
         removed_at = EXCLUDED.removed_at,
-        removal = EXCLUDED.removal,
-        readmissions = r.readmissions + EXCLUDED.readmissions
+        removal = EXCLUDED.removal
     RETURNING 1
 ),
 removed AS (
@@ -509,8 +572,6 @@ pub struct StatementParams {
     pub sources: Vec<Option<String>>,
     pub tips: Vec<Option<i64>>,
     pub counts: Vec<Option<i32>>,
-    pub readds: Vec<i32>,
-    pub first_add: Vec<bool>,
     pub removed_ms: Vec<Option<i64>>,
     pub removals: Vec<Option<String>>,
     pub started_at_ms: i64,
@@ -549,24 +610,14 @@ pub fn segment_statements(segment: &Segment) -> Vec<StatementParams> {
                 }
             }
             for (txid, summary) in rows {
+                let arrival = summary.arrival.as_ref();
                 params.txids.push(txid.clone());
+                params.first_ms.push(arrival.map(|a| a.at_ms));
                 params
-                    .first_ms
-                    .push(summary.arrival.as_ref().map(|a| a.at_ms));
-                params.sources.push(
-                    summary
-                        .arrival
-                        .as_ref()
-                        .map(|a| a.source.as_str().to_string()),
-                );
-                params
-                    .tips
-                    .push(summary.arrival.as_ref().and_then(|a| a.tip_height));
-                params
-                    .counts
-                    .push(summary.arrival.as_ref().and_then(|a| a.mempool_count));
-                params.readds.push(summary.readds);
-                params.first_add.push(summary.first_op_add);
+                    .sources
+                    .push(arrival.map(|a| a.source.as_str().to_string()));
+                params.tips.push(arrival.and_then(|a| a.tip_height));
+                params.counts.push(arrival.and_then(|a| a.mempool_count));
                 params.removed_ms.push(summary.removed.map(|(at, _)| at));
                 params
                     .removals
@@ -575,6 +626,15 @@ pub fn segment_statements(segment: &Segment) -> Vec<StatementParams> {
             params
         })
         .collect()
+}
+
+/// Deadline for one committed prefix: a fixed allowance plus one per
+/// statement, so a large indivisible session start is not retried forever.
+pub fn prefix_timeout(statements: usize) -> Duration {
+    let per_statement = Duration::from_secs(2).saturating_mul(statements as u32);
+    FLUSH_TIMEOUT
+        .saturating_add(per_statement)
+        .min(MAX_FLUSH_TIMEOUT)
 }
 
 pub struct Sink {
@@ -623,8 +683,6 @@ impl Sink {
             .bind(&p.sources)
             .bind(&p.tips)
             .bind(&p.counts)
-            .bind(&p.readds)
-            .bind(&p.first_add)
             .bind(&p.removed_ms)
             .bind(&p.removals)
             .bind(p.started_at_ms)
@@ -670,6 +728,8 @@ pub struct Writer {
     queue: Arc<Queue>,
     pending: Vec<Msg>,
     current: Option<SessionInfo>,
+    /// Weight of the next committed prefix; halves after a timeout.
+    chunk: usize,
 }
 
 impl Writer {
@@ -679,47 +739,77 @@ impl Writer {
             queue,
             pending: Vec::new(),
             current: None,
+            chunk: INITIAL_CHUNK,
         }
     }
 
-    /// Drain the queue into the pending batch and try to commit it.
-    /// On failure the batch stays pending (and keeps counting against the
-    /// queue bound) for the next attempt.
+    /// Drain the queue into the backlog and commit it as ordered prefixes of
+    /// bounded size. Each prefix is one transaction; only the uncommitted
+    /// suffix is kept after a failure. Cancelling this future is safe: a
+    /// prefix whose commit was not acknowledged is written again, and every
+    /// write is idempotent.
     pub async fn flush(&mut self) -> Result<(), String> {
         extend_coalescing(&mut self.pending, self.queue.take());
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let mut next = self.current.clone();
-        let segments = build_segments(&self.pending, &mut next);
-        let statements: Vec<StatementParams> =
-            segments.iter().flat_map(segment_statements).collect();
-        match tokio::time::timeout(FLUSH_TIMEOUT, self.sink.write(&statements)).await {
-            Ok(Ok(())) => {
-                let ops = self
-                    .pending
-                    .iter()
-                    .filter(|m| matches!(m, Msg::Op { .. }))
-                    .count();
-                self.pending.clear();
-                self.current = next;
-                self.queue.committed(ops);
-                Ok(())
+        while !self.pending.is_empty() {
+            let n = prefix_len(&self.pending, self.chunk);
+            let prefix = &self.pending[..n];
+            let weight: usize = prefix.iter().map(Msg::weight).sum();
+            let mut next = self.current.clone();
+            let segments = build_segments(prefix, &mut next);
+            let statements: Vec<StatementParams> =
+                segments.iter().flat_map(segment_statements).collect();
+            let timeout = prefix_timeout(statements.len());
+            match tokio::time::timeout(timeout, self.sink.write(&statements)).await {
+                Ok(Ok(())) => {
+                    let ops = prefix.iter().map(Msg::ops).sum();
+                    let sessions = prefix
+                        .iter()
+                        .filter(|m| matches!(m, Msg::Start { .. }))
+                        .count();
+                    self.pending.drain(..n);
+                    self.current = next;
+                    self.queue.committed(ops, sessions);
+                    if weight >= self.chunk {
+                        self.chunk = self.chunk.saturating_mul(2).min(MAX_CHUNK);
+                    }
+                }
+                Ok(Err(error)) => {
+                    // Smaller prefixes commit whatever precedes a message that
+                    // keeps failing, and recover sooner on a slow link.
+                    self.chunk = (self.chunk / 2).max(1);
+                    return Err(error);
+                }
+                Err(_) => {
+                    self.chunk = (self.chunk / 2).max(1);
+                    return Err(format!(
+                        "mempool receipt write timed out after {timeout:?}; next prefix weight {}",
+                        self.chunk
+                    ));
+                }
             }
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err("mempool receipt write timed out".into()),
         }
+        Ok(())
     }
 
-    /// Flush every [`FLUSH_INTERVAL`] until `stop`, then flush what is left.
-    pub async fn run(mut self, mut stop: watch::Receiver<bool>) {
+    /// Flush every [`FLUSH_INTERVAL`] until `stop` carries a deadline, then
+    /// flush what is left before that deadline. An in-flight flush is
+    /// cancelled when the stop arrives, and all shutdown work shares the one
+    /// deadline.
+    pub async fn run(mut self, mut stop: watch::Receiver<Option<tokio::time::Instant>>) {
         let mut failures = 0u32;
         loop {
+            if stop.borrow().is_some() {
+                break;
+            }
             tokio::select! {
                 _ = tokio::time::sleep(FLUSH_INTERVAL) => {}
-                _ = stop.changed() => break,
+                changed = stop.changed() => if changed.is_err() { break } else { continue },
             }
-            match self.flush().await {
+            let result = tokio::select! {
+                result = self.flush() => result,
+                changed = stop.changed() => if changed.is_err() { break } else { continue },
+            };
+            match result {
                 Ok(()) => {
                     if failures > 0 {
                         tracing::info!(failures, "mempool receipt writes recovered");
@@ -732,26 +822,33 @@ impl Writer {
                         %error,
                         failures,
                         uncommitted = self.queue.uncommitted(),
-                        "mempool receipt flush failed; keeping the batch"
+                        "mempool receipt flush failed; keeping the uncommitted suffix"
                     );
                 }
             }
         }
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_FLUSH_BUDGET;
-        while tokio::time::Instant::now() < deadline {
-            match self.flush().await {
-                Ok(()) if self.pending.is_empty() && self.queue.is_idle() => return,
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "mempool receipt shutdown flush failed");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = stop
+            .borrow()
+            .unwrap_or_else(|| tokio::time::Instant::now() + SHUTDOWN_BUDGET);
+        let drained = tokio::time::timeout_at(deadline, async {
+            loop {
+                match self.flush().await {
+                    Ok(()) if self.pending.is_empty() && self.queue.is_idle() => return,
+                    Ok(()) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "mempool receipt shutdown flush failed");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
                 }
             }
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!(
+                uncommitted = self.queue.uncommitted(),
+                "mempool receipts not written before the shutdown deadline"
+            );
         }
-        tracing::warn!(
-            uncommitted = self.queue.uncommitted(),
-            "mempool receipts not written before shutdown"
-        );
     }
 }
 
@@ -968,6 +1065,26 @@ async fn connect(url: &str) -> Result<IndexerClient<tonic::transport::Channel>, 
     Ok(IndexerClient::new(channel))
 }
 
+type Streams = (
+    tonic::Streaming<MempoolChangeMessage>,
+    tonic::Streaming<super::grpc::proto::BlockHashAndHeight>,
+);
+
+async fn subscribe(url: &str) -> Result<Streams, String> {
+    let mut client = connect(url).await?;
+    let mempool = client
+        .mempool_change(Empty {})
+        .await
+        .map_err(|e| format!("MempoolChange subscribe failed: {e}"))?
+        .into_inner();
+    let tips = client
+        .chain_tip_change(Empty {})
+        .await
+        .map_err(|e| format!("ChainTipChange subscribe failed: {e}"))?
+        .into_inner();
+    Ok((mempool, tips))
+}
+
 fn tip_of(message: &super::grpc::proto::BlockHashAndHeight) -> Option<i64> {
     (message.hash.len() == 32).then_some(i64::from(message.height))
 }
@@ -983,18 +1100,17 @@ pub async fn run_session<S: Snapshotter + ?Sized>(
     if *shutdown.borrow() {
         return SessionOutcome::Shutdown;
     }
-    let mut client = match connect(url).await {
-        Ok(client) => client,
-        Err(error) => return SessionOutcome::Ended(error),
-    };
     // Streams first, so nothing that changes during the snapshot is missed.
-    let mut mempool = match client.mempool_change(Empty {}).await {
-        Ok(response) => response.into_inner(),
-        Err(e) => return SessionOutcome::Ended(format!("MempoolChange subscribe failed: {e}")),
+    // Establishing them is bounded and yields to shutdown.
+    let subscribed = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return SessionOutcome::Shutdown,
+        result = tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe(url)) => result,
     };
-    let mut tips = match client.chain_tip_change(Empty {}).await {
-        Ok(response) => response.into_inner(),
-        Err(e) => return SessionOutcome::Ended(format!("ChainTipChange subscribe failed: {e}")),
+    let (mut mempool, mut tips) = match subscribed {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(error)) => return SessionOutcome::Ended(error),
+        Err(_) => return SessionOutcome::Ended("mempool stream subscription timed out".into()),
     };
 
     let mut tip: Option<i64> = None;
@@ -1047,20 +1163,11 @@ pub async fn run_session<S: Snapshotter + ?Sized>(
         Ok(result) => result,
         Err(_) => return SessionOutcome::Overflow,
     };
-    if queue.uncommitted().saturating_add(ops.len()) > queue.capacity() {
-        return SessionOutcome::Overflow;
-    }
     let session_id = session_id(reconcile_ms);
-    queue.push_control(Msg::Start {
-        session_id: session_id.clone(),
-        started_at_ms: reconcile_ms,
-        snapshot_count,
-    });
-    if queue.push_ops(ops).is_err() {
-        queue.push_control(Msg::End {
-            at_ms: reconcile_ms,
-            reason: END_OVERFLOW,
-        });
+    if queue
+        .push_session(session_id.clone(), reconcile_ms, snapshot_count, ops)
+        .is_err()
+    {
         return SessionOutcome::Overflow;
     }
     tracing::info!(
@@ -1102,7 +1209,7 @@ pub async fn run_session<S: Snapshotter + ?Sized>(
                                 if resync.is_some() {
                                     resync_changes.insert(txid.clone(), matches!(op, Op::Add(_)));
                                 }
-                                if queue.push_ops(vec![(txid, op)]).is_err() {
+                                if queue.push_op(txid, op).is_err() {
                                     tracing::warn!(
                                         capacity = queue.capacity(),
                                         "mempool receipt queue full; ending the session"
@@ -1197,6 +1304,18 @@ pub async fn run_reader<S: Snapshotter + ?Sized>(
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
+        // Do not queue more sessions while the writer cannot commit them.
+        loop {
+            let drained = queue.drained.notified();
+            if queue.queued_sessions() < MAX_QUEUED_SESSIONS {
+                break;
+            }
+            tokio::select! {
+                _ = drained => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = shutdown.changed() => return,
+            }
+        }
         let started = tokio::time::Instant::now();
         let outcome = run_session(url, rpc, queue, &mut shutdown).await;
         if started.elapsed() >= HEALTHY_SESSION {
@@ -1269,17 +1388,24 @@ pub async fn run(
     }
     let sink = Sink::new(database_url, observer, network)?;
     let queue = Arc::new(Queue::new(MAX_PENDING_EVENTS));
-    let (stop_writer, writer_stop) = watch::channel(false);
+    let (stop_writer, writer_stop) = watch::channel(None);
     let writer = tokio::spawn(Writer::new(sink, queue.clone()).run(writer_stop));
     let (stop_reader, reader_stop) = watch::channel(false);
-    tokio::spawn(async move {
+    // One absolute deadline for all shutdown work, set when the signal arrives.
+    let signal = tokio::spawn(async move {
         shutdown_signal().await;
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_BUDGET;
         tracing::info!("mempool recorder shutting down");
         let _ = stop_reader.send(true);
+        deadline
     });
     tracing::info!(observer, network, "mempool recorder starting");
+    // The reader returns only on shutdown, after enqueuing the session end.
     run_reader(grpc_url, &rpc, &queue, reader_stop).await;
-    let _ = stop_writer.send(true);
+    let deadline = signal
+        .await
+        .unwrap_or_else(|_| tokio::time::Instant::now() + SHUTDOWN_BUDGET);
+    let _ = stop_writer.send(Some(deadline));
     writer
         .await
         .map_err(|_| "mempool receipt writer failed".to_string())
@@ -1362,14 +1488,13 @@ mod tests {
     }
 
     #[test]
-    fn summaries_track_readmission_and_final_removal() {
+    fn summaries_clear_removal_on_readmission() {
         let mut s = Summary::new(&add(1_000, Source::Stream));
-        s.apply(&add(1_100, Source::Stream)); // duplicate ADDED: not a readmission
-        assert_eq!(s.readds, 0);
+        s.apply(&add(1_100, Source::Stream)); // duplicate ADDED
+        assert_eq!(s.removed, None);
         s.apply(&mined(2_000));
         assert_eq!(s.removed, Some((2_000, Removal::Mined)));
         s.apply(&add(3_000, Source::Stream)); // reorg: back in the mempool
-        assert_eq!(s.readds, 1);
         assert_eq!(s.removed, None);
         assert_eq!(s.arrival.as_ref().unwrap().at_ms, 1_000);
         s.apply(&Op::Remove {
@@ -1377,12 +1502,11 @@ mod tests {
             removal: Removal::Invalidated,
         });
         assert_eq!(s.removed, Some((4_000, Removal::Invalidated)));
-        assert!(s.first_op_add);
 
         let mut r = Summary::new(&mined(5_000));
-        assert!(!r.first_op_add && r.arrival.is_none());
+        assert!(r.arrival.is_none());
         r.apply(&add(6_000, Source::Stream));
-        assert_eq!(r.readds, 1);
+        assert_eq!(r.removed, None);
         assert_eq!(r.arrival.as_ref().unwrap().source, Source::Stream);
     }
 
@@ -1560,23 +1684,16 @@ mod tests {
         q.push_control(Msg::Tick { at_ms: 1 });
         q.push_control(Msg::Tick { at_ms: 3 });
         q.push_control(Msg::Tick { at_ms: 2 });
-        assert!(q
-            .push_ops(vec![(txid(1), add(1, Source::Stream)); 3])
-            .is_err());
-        assert_eq!(q.uncommitted(), 0);
-        q.push_ops(vec![(txid(1), add(1, Source::Stream)); 2])
-            .unwrap();
-        assert_eq!(
-            q.push_ops(vec![(txid(2), add(2, Source::Stream))]),
-            Err(QueueFull)
-        );
+        q.push_op(txid(1), add(1, Source::Stream)).unwrap();
+        q.push_op(txid(1), add(1, Source::Stream)).unwrap();
+        assert_eq!(q.push_op(txid(2), add(2, Source::Stream)), Err(QueueFull));
         let msgs = q.take();
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0], Msg::Tick { at_ms: 3 });
         // Taken but uncommitted ops still count against the bound.
-        assert!(q.push_ops(vec![(txid(2), add(2, Source::Stream))]).is_err());
-        q.committed(2);
-        assert!(q.push_ops(vec![(txid(2), add(2, Source::Stream))]).is_ok());
+        assert!(q.push_op(txid(2), add(2, Source::Stream)).is_err());
+        q.committed(2, 0);
+        assert!(q.push_op(txid(2), add(2, Source::Stream)).is_ok());
 
         let mut pending = vec![Msg::Tick { at_ms: 5 }];
         extend_coalescing(
@@ -1586,11 +1703,71 @@ mod tests {
         assert_eq!(pending, vec![Msg::Tick { at_ms: 6 }]);
     }
 
+    #[test]
+    fn session_start_and_reconciled_ops_are_enqueued_atomically() {
+        let q = Queue::new(3);
+        q.push_op(txid(9), add(1, Source::Stream)).unwrap();
+        // Three more would exceed the bound: nothing at all is enqueued.
+        let ops = vec![
+            (txid(1), add(10, Source::Snapshot)),
+            (txid(2), add(5, Source::Stream)),
+            (txid(3), add(10, Source::Snapshot)),
+        ];
+        assert_eq!(
+            q.push_session("s".into(), 10, 2, ops.clone()),
+            Err(QueueFull)
+        );
+        assert_eq!((q.uncommitted(), q.queued_sessions()), (1, 0));
+        assert_eq!(q.take().len(), 1);
+        q.committed(1, 0);
+        q.push_session("s".into(), 10, 2, ops.clone()).unwrap();
+        assert_eq!((q.uncommitted(), q.queued_sessions()), (3, 1));
+        let msgs = q.take();
+        assert_eq!(msgs.len(), 1, "start and its ops are one message");
+        assert_eq!(msgs[0].ops(), 3);
+        // Even a prefix budget of one keeps the start with all of its ops.
+        assert_eq!(prefix_len(&msgs, 1), 1);
+        let mut current = None;
+        let segments = build_segments(&msgs, &mut current);
+        assert_eq!(segments[0].rows.len(), 3);
+        assert_eq!(segments[0].heartbeat_ms, 10);
+        q.committed(3, 1);
+        assert!(q.is_idle());
+    }
+
+    #[test]
+    fn prefixes_are_bounded_ordered_and_never_empty() {
+        let msgs = vec![
+            start("a", 1),
+            Msg::Op {
+                txid: txid(1),
+                op: add(2, Source::Stream),
+            },
+            Msg::Tick { at_ms: 3 },
+            Msg::End {
+                at_ms: 4,
+                reason: END_STREAM_ERROR,
+            },
+        ];
+        // Weights: empty start 1, op 2 (message + receipt), tick 1, end 1.
+        assert_eq!(prefix_len(&msgs, 0), 1);
+        assert_eq!(prefix_len(&msgs, 2), 1);
+        assert_eq!(prefix_len(&msgs, 3), 2);
+        assert_eq!(prefix_len(&msgs, 4), 3);
+        assert_eq!(prefix_len(&msgs, 5), 4);
+        assert_eq!(prefix_len(&msgs, 100), 4);
+        assert_eq!(prefix_len(&[], 10), 0);
+        assert_eq!(prefix_timeout(0), FLUSH_TIMEOUT);
+        assert_eq!(prefix_timeout(1), Duration::from_secs(12));
+        assert_eq!(prefix_timeout(1_000), MAX_FLUSH_TIMEOUT);
+    }
+
     fn start(id: &str, at: i64) -> Msg {
         Msg::Start {
             session_id: id.into(),
             started_at_ms: at,
             snapshot_count: 0,
+            ops: Vec::new(),
         }
     }
 
@@ -1842,12 +2019,14 @@ mod tests {
         assert_eq!(snapshot_count, 2);
         let ops: Vec<(String, Op)> = msgs
             .iter()
-            .filter_map(|m| match m {
-                Msg::Op { txid, op } => Some((txid.clone(), op.clone())),
-                _ => None,
+            .flat_map(|m| match m {
+                Msg::Start { ops, .. } => ops.clone(),
+                Msg::Op { txid, op } => vec![(txid.clone(), op.clone())],
+                _ => Vec::new(),
             })
             .collect();
         assert_eq!(ops.len(), 3);
+        assert_eq!(msgs[0].ops(), 2, "reconciled ops travel inside the start");
         // Snapshot-only tx 1 at the reconcile time; tx 2 from the stream before it.
         assert_eq!(ops[0].0, txid(1));
         assert!(
@@ -1873,6 +2052,129 @@ mod tests {
         };
         assert_eq!(reason, END_STREAM_ERROR);
         assert_eq!(at_ms, live.at_ms);
+    }
+
+    async fn mock_server(
+        mempool: tokio::sync::mpsc::Receiver<Result<MempoolChangeMessage, Status>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let node = MockNode {
+            mempool: std::sync::Mutex::new(Some(mempool)),
+        };
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(IndexerServer::new(node))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        (url, server)
+    }
+
+    struct ImmediateSnapshot;
+
+    impl Snapshotter for ImmediateSnapshot {
+        fn mempool_txids(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn block_count(&self) -> BoxFuture<'_, Result<u64, String>> {
+            Box::pin(async { Ok(1) })
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_does_not_queue_sessions_beyond_the_cap() {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let (url, server) = mock_server(rx).await;
+        let queue = Arc::new(Queue::new(100));
+        for i in 0..MAX_QUEUED_SESSIONS {
+            queue
+                .push_session(format!("q{i}"), i as i64, 0, Vec::new())
+                .unwrap();
+            queue.push_control(Msg::End {
+                at_ms: i as i64,
+                reason: END_STREAM_ERROR,
+            });
+        }
+        let (stop, shutdown) = watch::channel(false);
+        let reader = {
+            let queue = queue.clone();
+            tokio::spawn(
+                async move { run_reader(&url, &ImmediateSnapshot, &queue, shutdown).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A reachable node would have started a session; the cap holds it back.
+        assert_eq!(queue.take().len(), 2 * MAX_QUEUED_SESSIONS);
+        // Once the writer commits them, the reader starts a session.
+        queue.committed(0, MAX_QUEUED_SESSIONS);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = queue.take();
+        assert!(
+            matches!(started.first(), Some(Msg::Start { .. })),
+            "{started:?}"
+        );
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("reader stops on shutdown")
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_node_that_never_answers_the_subscription_does_not_block_shutdown() {
+        // Accepts TCP but never speaks HTTP/2.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let queue = Queue::new(10);
+        let (stop, mut shutdown) = watch::channel(false);
+        let session = tokio::spawn(async move {
+            let outcome = run_session(&url, &ImmediateSnapshot, &queue, &mut shutdown).await;
+            (outcome, queue.take())
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = tokio::time::Instant::now();
+        stop.send(true).unwrap();
+        let (outcome, msgs) = tokio::time::timeout(Duration::from_secs(2), session)
+            .await
+            .expect("subscription wait yields to shutdown")
+            .unwrap();
+        assert_eq!(outcome, SessionOutcome::Shutdown);
+        assert!(msgs.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        hold.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_shutdown_respects_one_absolute_deadline() {
+        // Nothing listens on port 9: every write waits for the 3 s acquire timeout.
+        let sink = Sink::new("postgres://u@127.0.0.1:9/x", "local-node", "mainnet").unwrap();
+        let queue = Arc::new(Queue::new(10));
+        queue.push_session("d".into(), T0, 0, Vec::new()).unwrap();
+        queue.push_control(Msg::Tick { at_ms: T0 + 1 });
+        let (stop, stop_rx) = watch::channel(None);
+        let started = tokio::time::Instant::now();
+        let writer = tokio::spawn(Writer::new(sink, queue.clone()).run(stop_rx));
+        // Let the periodic flush begin, then stop with a deadline 300 ms away.
+        tokio::time::sleep(FLUSH_INTERVAL + Duration::from_millis(300)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        stop.send(Some(deadline)).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("writer stops by its deadline")
+            .unwrap();
+        let finished = tokio::time::Instant::now();
+        assert!(finished < deadline + Duration::from_millis(200));
+        assert!(finished - started < FLUSH_INTERVAL + Duration::from_secs(1));
+        assert_eq!(queue.queued_sessions(), 1, "nothing was committed");
     }
 
     // ---- SQL against a disposable PostgreSQL ---------------------------------
@@ -1926,12 +2228,21 @@ mod tests {
         count: Option<i32>,
         removed_ms: Option<i64>,
         removal: Option<String>,
-        readmissions: i32,
     }
 
+    type RowTuple = (
+        i64,
+        String,
+        String,
+        Option<i64>,
+        Option<i32>,
+        Option<i64>,
+        Option<String>,
+    );
+
     async fn row(sink: &Sink, txid: &str) -> Option<Row> {
-        sqlx::query_as::<_, (i64, String, String, Option<i64>, Option<i32>, Option<i64>, Option<String>, i32)>(
-            "SELECT (extract(epoch FROM first_received_at) * 1000)::bigint, source, session_id, arrival_tip_height, mempool_count, (extract(epoch FROM removed_at) * 1000)::bigint, removal, readmissions FROM mempool_receipts WHERE observer = $1 AND txid = $2",
+        sqlx::query_as::<_, RowTuple>(
+            "SELECT (extract(epoch FROM first_received_at) * 1000)::bigint, source, session_id, arrival_tip_height, mempool_count, (extract(epoch FROM removed_at) * 1000)::bigint, removal FROM mempool_receipts WHERE observer = $1 AND txid = $2",
         )
         .bind(&sink.observer)
         .bind(txid)
@@ -1946,7 +2257,6 @@ mod tests {
             count: r.4,
             removed_ms: r.5,
             removal: r.6,
-            readmissions: r.7,
         })
     }
 
@@ -1961,38 +2271,50 @@ mod tests {
         .unwrap()
     }
 
+    async fn session_count(sink: &Sink) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM mempool_observer_sessions WHERE observer = $1")
+            .bind(&sink.observer)
+            .fetch_one(&sink.pool)
+            .await
+            .unwrap()
+    }
+
+    fn push(queue: &Queue, ops: Vec<(String, Op)>) {
+        for (txid, op) in ops {
+            queue.push_op(txid, op).unwrap();
+        }
+    }
+
     const T0: i64 = 1_800_000_000_000;
 
     #[tokio::test]
     async fn upsert_sql_applies_the_merge_rules() {
         let sink = test_sink("local-node").await;
         let queue = Arc::new(Queue::new(1_000));
-        let mut writer = Writer {
-            sink,
-            queue: queue.clone(),
-            pending: Vec::new(),
-            current: None,
-        };
+        let mut writer = Writer::new(sink, queue.clone());
         let (a, b, c, d, e) = (txid(0xa), txid(0xb), txid(0xc), txid(0xd), txid(0xe));
 
         // Session 1: snapshot a, stream b, c; c mined; d removal for an unknown tx.
-        queue.push_control(Msg::Start {
-            session_id: "s1".into(),
-            started_at_ms: T0,
-            snapshot_count: 1,
-        });
         queue
-            .push_ops(vec![
-                (a.clone(), add(T0, Source::Snapshot)),
+            .push_session(
+                "s1".into(),
+                T0,
+                1,
+                vec![(a.clone(), add(T0, Source::Snapshot))],
+            )
+            .unwrap();
+        push(
+            &queue,
+            vec![
                 (b.clone(), add(T0 + 10, Source::Stream)),
                 (c.clone(), add(T0 + 20, Source::Stream)),
                 (c.clone(), mined(T0 + 30)),
                 (d.clone(), mined(T0 + 40)),
-            ])
-            .unwrap();
+            ],
+        );
         queue.push_control(Msg::Tick { at_ms: T0 + 50 });
         writer.flush().await.unwrap();
-        assert_eq!(queue.uncommitted(), 0);
+        assert!(queue.is_idle());
         assert_eq!(row(&writer.sink, &d).await, None);
         let rc = row(&writer.sink, &c).await.unwrap();
         assert_eq!(
@@ -2005,48 +2327,46 @@ mod tests {
         );
 
         // Session 1 continues: a later stream ADDED for snapshot tx a keeps the
-        // snapshot; c is readmitted after a reorg; a later batch's removal of b.
-        queue
-            .push_ops(vec![
+        // snapshot; c is back after a reorg; a later batch's removal of b.
+        push(
+            &queue,
+            vec![
                 (a.clone(), add(T0 + 60, Source::Stream)),
                 (c.clone(), add(T0 + 70, Source::Stream)),
                 (b.clone(), mined(T0 + 80)),
-            ])
-            .unwrap();
+            ],
+        );
         queue.push_control(Msg::Tick { at_ms: T0 + 90 });
         queue.push_control(Msg::End {
             at_ms: T0 + 85,
             reason: END_STREAM_ERROR,
         });
         // Session 2 reconnects: snapshot of b (removed) and c, stream e.
-        queue.push_control(Msg::Start {
-            session_id: "s2".into(),
-            started_at_ms: T0 + 1_000,
-            snapshot_count: 2,
-        });
         queue
-            .push_ops(vec![
-                (b.clone(), add(T0 + 1_000, Source::Snapshot)),
-                (c.clone(), add(T0 + 1_000, Source::Snapshot)),
-                (e.clone(), add(T0 + 1_010, Source::Stream)),
-            ])
+            .push_session(
+                "s2".into(),
+                T0 + 1_000,
+                2,
+                vec![
+                    (b.clone(), add(T0 + 1_000, Source::Snapshot)),
+                    (c.clone(), add(T0 + 1_000, Source::Snapshot)),
+                ],
+            )
             .unwrap();
+        push(&queue, vec![(e.clone(), add(T0 + 1_010, Source::Stream))]);
         writer.flush().await.unwrap();
 
         let ra = row(&writer.sink, &a).await.unwrap();
         assert_eq!((ra.first_ms, ra.source.as_str()), (T0, "snapshot"));
         assert_eq!(ra.session_id, "s1");
         let rb = row(&writer.sink, &b).await.unwrap();
-        // A snapshot never downgrades a stream receipt or moves it later, but
-        // its reappearance after a removal is a readmission.
+        // A snapshot never downgrades a stream receipt or moves it later, and
+        // its reappearance after a removal clears the removal.
         assert_eq!((rb.first_ms, rb.source.as_str()), (T0 + 10, "stream"));
-        assert_eq!((rb.removed_ms, rb.readmissions), (None, 1));
+        assert_eq!((rb.removed_ms, rb.removal), (None, None));
         let rc = row(&writer.sink, &c).await.unwrap();
         assert_eq!((rc.first_ms, rc.source.as_str()), (T0 + 20, "stream"));
-        assert_eq!(
-            (rc.removed_ms, rc.removal, rc.readmissions),
-            (None, None, 1)
-        );
+        assert_eq!((rc.removed_ms, rc.removal), (None, None));
         let re = row(&writer.sink, &e).await.unwrap();
         assert_eq!((re.session_id.as_str(), re.count), ("s2", Some(1)));
         assert_eq!(
@@ -2058,15 +2378,15 @@ mod tests {
             (T0 + 1_000, T0 + 1_000, None, None, 2)
         );
 
-        // An earlier stream receipt (another write path, e.g. clock correction)
-        // replaces a snapshot with all of its arrival fields.
+        // An earlier stream receipt (e.g. after a clock correction) replaces a
+        // snapshot with all of its arrival fields.
         let earlier = Arrival {
             at_ms: T0 - 5,
             source: Source::Stream,
             tip_height: Some(99),
             mempool_count: Some(4),
         };
-        queue.push_ops(vec![(a.clone(), Op::Add(earlier))]).unwrap();
+        push(&queue, vec![(a.clone(), Op::Add(earlier))]);
         // Idle flushes still advance the heartbeat.
         queue.push_control(Msg::Tick { at_ms: T0 + 3_000 });
         writer.flush().await.unwrap();
@@ -2081,7 +2401,6 @@ mod tests {
                 count: Some(4),
                 removed_ms: None,
                 removal: None,
-                readmissions: 0
             }
         );
         assert_eq!(session_row(&writer.sink, "s2").await.1, T0 + 3_000);
@@ -2101,31 +2420,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rewriting_a_batch_after_a_lost_acknowledgement_changes_nothing() {
+        let sink = test_sink("local-node").await;
+        let msgs = vec![
+            Msg::Start {
+                session_id: "r".into(),
+                started_at_ms: T0,
+                snapshot_count: 1,
+                ops: vec![(txid(1), add(T0, Source::Snapshot))],
+            },
+            Msg::Op {
+                txid: txid(2),
+                op: add(T0 + 1, Source::Stream),
+            },
+            Msg::Op {
+                txid: txid(2),
+                op: mined(T0 + 2),
+            },
+            Msg::Op {
+                txid: txid(2),
+                op: add(T0 + 3, Source::Stream),
+            },
+            Msg::Op {
+                txid: txid(1),
+                op: mined(T0 + 4),
+            },
+            Msg::Tick { at_ms: T0 + 5 },
+        ];
+        let statements: Vec<StatementParams> = build_segments(&msgs, &mut None)
+            .iter()
+            .flat_map(segment_statements)
+            .collect();
+        sink.write(&statements).await.unwrap();
+        let before = (
+            row(&sink, &txid(1)).await,
+            row(&sink, &txid(2)).await,
+            session_row(&sink, "r").await,
+        );
+        sink.write(&statements).await.unwrap();
+        let after = (
+            row(&sink, &txid(1)).await,
+            row(&sink, &txid(2)).await,
+            session_row(&sink, "r").await,
+        );
+        assert_eq!(before, after);
+        let r2 = after.1.unwrap();
+        assert_eq!((r2.first_ms, r2.removed_ms), (T0 + 1, None));
+        assert_eq!(after.0.unwrap().removal.as_deref(), Some("mined"));
+    }
+
+    #[tokio::test]
     async fn failed_writes_keep_the_batch_and_never_advance_the_heartbeat() {
         let sink = test_sink("local-node").await;
         let queue = Arc::new(Queue::new(10));
-        let mut writer = Writer {
-            sink,
-            queue: queue.clone(),
-            pending: Vec::new(),
-            current: None,
-        };
-        queue.push_control(Msg::Start {
-            session_id: "f".into(),
-            started_at_ms: T0,
-            snapshot_count: 0,
-        });
+        let mut writer = Writer::new(sink, queue.clone());
+        queue.push_session("f".into(), T0, 0, Vec::new()).unwrap();
         queue.push_control(Msg::Tick { at_ms: T0 + 1 });
         writer.flush().await.unwrap();
         // A receipt with a malformed txid violates the table's CHECK: the
         // whole statement, heartbeat included, must roll back.
         queue
-            .push_ops(vec![("not-a-txid".into(), add(T0 + 2, Source::Stream))])
+            .push_op("not-a-txid".into(), add(T0 + 2, Source::Stream))
             .unwrap();
         queue.push_control(Msg::Tick { at_ms: T0 + 3 });
         assert!(writer.flush().await.is_err());
         assert_eq!(queue.uncommitted(), 1);
         assert_eq!(writer.pending.len(), 2);
         assert_eq!(session_row(&writer.sink, "f").await.1, T0 + 1);
+    }
+
+    #[tokio::test]
+    async fn a_backlog_commits_in_ordered_prefixes_and_keeps_only_the_failed_suffix() {
+        let sink = test_sink("backlog").await;
+        let queue = Arc::new(Queue::new(1_000));
+        let mut writer = Writer::new(sink, queue.clone());
+        writer.chunk = 3;
+        // Many short reconnect sessions queued during an outage.
+        for i in 0..20i64 {
+            let at = T0 + i * 1_000;
+            queue
+                .push_session(
+                    format!("b{i}"),
+                    at,
+                    1,
+                    vec![(txid(i as u8), add(at, Source::Snapshot))],
+                )
+                .unwrap();
+            queue.push_control(Msg::Tick { at_ms: at + 500 });
+            queue.push_control(Msg::End {
+                at_ms: at + 600,
+                reason: END_STREAM_ERROR,
+            });
+        }
+        // Session 20 holds a receipt that can never be written.
+        let bad_at = T0 + 20_000;
+        queue
+            .push_session("b20".into(), bad_at, 0, Vec::new())
+            .unwrap();
+        queue.push_control(Msg::Tick { at_ms: bad_at + 1 });
+        queue
+            .push_op("not-a-txid".into(), add(bad_at + 2, Source::Stream))
+            .unwrap();
+        queue.push_control(Msg::Tick { at_ms: bad_at + 3 });
+        assert_eq!(queue.queued_sessions(), 21);
+
+        // Retries shrink the prefix until only the failing receipt is left.
+        for _ in 0..20 {
+            assert!(writer.flush().await.is_err());
+        }
+        assert_eq!(writer.chunk, 1);
+        // Every earlier session committed with its own heartbeat and end.
+        assert_eq!(session_count(&writer.sink).await, 21);
+        for i in [0i64, 7, 19] {
+            let at = T0 + i * 1_000;
+            assert_eq!(
+                session_row(&writer.sink, &format!("b{i}")).await,
+                (
+                    at,
+                    at + 500,
+                    Some(at + 600),
+                    Some(END_STREAM_ERROR.into()),
+                    1
+                )
+            );
+            assert!(row(&writer.sink, &txid(i as u8)).await.is_some());
+        }
+        // The failing session's start and first tick committed; its heartbeat
+        // never passes the receipt that failed.
+        assert_eq!(session_row(&writer.sink, "b20").await.1, bad_at + 1);
+        assert_eq!(queue.queued_sessions(), 0);
+        assert_eq!(queue.uncommitted(), 1);
+        assert_eq!(
+            writer.pending,
+            vec![
+                Msg::Op {
+                    txid: "not-a-txid".into(),
+                    op: add(bad_at + 2, Source::Stream)
+                },
+                Msg::Tick { at_ms: bad_at + 3 }
+            ]
+        );
+        assert_eq!(writer.current.as_ref().unwrap().session_id, "b20");
     }
 }

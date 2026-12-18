@@ -221,11 +221,16 @@ tip height and the size of this observer's mempool view at that moment (unknown
 for events received during the snapshot). The view is re-read from the node
 every five minutes; drift is logged and corrected.
 
-A separate writer task upserts receipts every two seconds in one statement
-with the session heartbeat. A receipt's first time never moves later, a
-snapshot never replaces a stream receipt, and a stream receipt later than an
-existing snapshot keeps the snapshot. A transaction added again after a
-removal increments `readmissions` and clears `removed_at`/`removal`.
+A separate writer task commits the backlog every two seconds as ordered
+prefixes of bounded size, each one transaction carrying the receipts and the
+session heartbeat they cover. A failed or timed-out prefix halves the next
+one, so a backlog drains even over a slow link and only the uncommitted suffix
+is kept. A session start and its snapshot and buffered receipts are one
+message and are never committed apart. Every write is idempotent, so a batch
+whose commit acknowledgement was lost is simply written again. A receipt's
+first time never moves later, a snapshot never replaces a stream receipt, and
+a stream receipt later than an existing snapshot keeps the snapshot. A
+transaction added again after a removal clears `removed_at`/`removal`.
 
 Coverage is `started_at` to `coalesce(ended_at, heartbeat_at)`. The heartbeat
 only advances to a time once every event received before it is committed. A
@@ -235,4 +240,7 @@ lagging stream before closing it), or `overflow` (50,000 uncommitted events,
 for example during a database outage). The reader never waits on PostgreSQL;
 after an overflow it waits until the writer has caught up, then starts a new
 session with a fresh snapshot. Stream failures reconnect with backoff (1 s to
-60 s), each as a new session. Retention belongs to the explorer.
+60 s), each as a new session; while four session starts are uncommitted (a
+database outage) no new session is started. Connecting and subscribing time
+out after 15 s and yield to shutdown. On SIGTERM all shutdown work shares one
+12 s deadline (the units allow 20 s). Retention belongs to the explorer.

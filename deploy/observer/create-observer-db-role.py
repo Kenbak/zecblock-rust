@@ -29,9 +29,16 @@ def role_sql(role, db, password):
     assert re.fullmatch(r'[a-z0-9_]{1,63}', role) and re.fullmatch(r'[0-9a-f]{64}', password)
     # Mempool recording (migration 063) runs only on observers ZecBlock
     # operates; partner roles (zecblock_capture_ext_*) never get these tables.
-    mempool = '' if role.startswith('zecblock_capture_ext_') else (
+    partner = role.startswith('zecblock_capture_ext_')
+    mempool = '' if partner else (
         f'GRANT SELECT, INSERT, UPDATE ON mempool_observer_sessions, mempool_receipts TO {role};\n')
-    return f"""DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{role}') THEN CREATE ROLE {role} LOGIN; END IF; END $$;
+    # Runs in one transaction (see main). Refuse before touching credentials
+    # when an own observer's grant would fail on a database without 063.
+    require_063 = '' if partner else (
+        "DO $$ BEGIN IF to_regclass('public.mempool_receipts') IS NULL "
+        "OR to_regclass('public.mempool_observer_sessions') IS NULL THEN "
+        "RAISE EXCEPTION 'migration 063 (mempool waits) is not applied'; END IF; END $$;\n")
+    return f"""{require_063}DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{role}') THEN CREATE ROLE {role} LOGIN; END IF; END $$;
 ALTER ROLE {role} WITH PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 4;
 GRANT CONNECT ON DATABASE {db} TO {role};
 GRANT USAGE ON SCHEMA public TO {role};
@@ -49,7 +56,10 @@ def main(argv):
     if out.exists():
         raise SystemExit(f'{out} already exists; inspect before replacement')
     password = secrets.token_hex(32)
-    r = subprocess.run(['sudo', '-u', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-d', db],
+    # One transaction: a failed grant must not leave a changed password behind
+    # (ALTER ROLE ... PASSWORD would otherwise commit on its own).
+    r = subprocess.run(['sudo', '-u', 'postgres', 'psql', '-X', '--single-transaction',
+                        '-v', 'ON_ERROR_STOP=1', '-d', db],
                        input=role_sql(role, db, password), text=True, capture_output=True)
     if r.returncode:
         raise SystemExit('role setup failed; inspect locally (output withheld)')
