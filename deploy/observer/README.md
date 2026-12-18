@@ -104,6 +104,14 @@ connection each, and a timed-out transaction's server session can outlive the
 client for a moment while the pool reconnects. Existing roles created with
 limit 2 need `ALTER ROLE ... CONNECTION LIMIT 4` (owner-approved, no restart).
 
+**Mempool recorder** (ZecBlock-operated observers only, never partner
+nodes): after the collector is accepted, install
+`zecblock-mempool-recorder.service` from this directory. It reuses the
+collector's binary, env file and `OBSERVER` name, runs as its own unit and
+writes only `mempool_observer_sessions` and `mempool_receipts` (migration
+063). The role needs those grants (migration 063 grants roles that existed when
+it ran) and one more connection. See `docs/orphan-capture-shadow.md`.
+
 Rollback: stop the collector, revoke and drop the role's login, remove the
 pg_hba line and WireGuard peer. Captured rows and receipts are evidence and
 remain.

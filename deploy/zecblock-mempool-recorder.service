@@ -1,0 +1,38 @@
+[Unit]
+Description=ZecBlock mempool arrival recorder (primary)
+# Separate from cipherscan-orphan-collector.service on purpose: neither unit
+# depends on the other, so a failure in one never stops the other.
+After=network-online.target postgresql.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Same env file as the block collector, so the recorder uses the collector's
+# capture role, node and network. --observer must equal the collector's name.
+EnvironmentFile=/etc/cipherscan/orphan-collector.env
+Environment=TOKIO_WORKER_THREADS=2
+ExecStart=/opt/cipherscan-orphan-collector/cipherscan-indexer mempool-record --observer local-node
+Restart=on-failure
+RestartSec=10
+# SIGTERM ends the session and flushes for up to 10 s.
+TimeoutStopSec=20
+UMask=0077
+MemoryMax=256M
+MemorySwapMax=0
+CPUQuota=25%
+IOWeight=10
+Nice=10
+TasksMax=32
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
