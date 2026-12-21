@@ -7,8 +7,8 @@ authors = ["CipherScan"]
 license = "MIT"
 
 [dependencies]
-# Stay on the patched 1.51 line; RUSTSEC-2026-0386 also affects 1.52.
-tokio = { version = "~1.51.6", features = ["full"] }
+# RUSTSEC-2026-0386 affects 1.52; the Dependency security job checks this line.
+tokio = { version = "~1.54.2", features = ["full"] }
 
 # Database
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono"] }
@@ -37,7 +37,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
 ripemd = "0.1"
 bs58 = "0.5"
-base64 = "0.22"
+base64 = "0.23"
 
 # Environment
 dotenvy = "0.15"

@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install protoc (required to build the gRPC .proto files)
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -56,7 +56,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install protoc and postgresql-client
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler postgresql-client
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -97,7 +97,7 @@ jobs:
         run: cargo test --locked --release -- --test-threads=4
 
       - name: Publish the tested indexer binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cipherscan-indexer-linux-x86_64-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: target/release/cipherscan-indexer
@@ -108,7 +108,7 @@ jobs:
     name: monitoring configs (promtool + amtool)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Fetch pinned promtool and amtool (SHA-256 verified)
         run: |
           set -euo pipefail
