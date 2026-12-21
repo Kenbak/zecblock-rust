@@ -1,0 +1,87 @@
+#!/bin/bash -p
+# Installed by deploy/priv/install-collectors.sh as
+# /usr/local/sbin/zecblock-collectors-deploy-priv (root 0755). The only root
+# action zecblock-deploy may run to put a released build on a host's collectors.
+#
+#   zecblock-collectors-deploy-priv check   <release_id> <artifact_sha256>
+#   zecblock-collectors-deploy-priv install <release_id> <artifact_sha256>
+#   zecblock-collectors-deploy-priv clean   <release_id>
+#
+# It copies the staged binary, read with the deploy user's own permissions, into
+# a root-owned directory and hands it to the root-owned
+# deploy-indexer-artifact.py, which verifies the SHA-256, touches only
+# /opt/cipherscan-*/cipherscan-indexer, never the live indexer, and checks the
+# units it restarts. `check` is that script's dry run.
+set -euo pipefail
+trap '' HUP PIPE
+
+# --- fixed layout (tests replace these exact lines) ---------------------------
+SELF=/usr/local/sbin/zecblock-collectors-deploy-priv
+TOOL=/usr/local/lib/zecblock/deploy-indexer-artifact.py
+STAGING_DIR=/var/lib/zecblock-deploy/indexer-staging
+WORK_ROOT=/var/tmp
+OWNER_UID=0
+MAX_ARTIFACT_BYTES=268435456
+# ------------------------------------------------------------------------------
+
+# Pin the environment instead of relying on sudo's env_reset.
+if [[ "${ZCD_CLEAN:-}" != 1 ]]; then
+  exec /usr/bin/env -i ZCD_CLEAN=1 ZCD_SUDO_USER="${SUDO_USER:-}" \
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C /bin/bash -p "$SELF" "$@"
+fi
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+DEPLOY_USER=zecblock-deploy
+
+audit() { logger -t zecblock-collectors-deploy-priv -- "$*" 2>/dev/null || true; }
+die() {
+  printf 'zecblock-collectors-deploy-priv: %s\n' "$*" >&2
+  audit "refused: $*"
+  exit 1
+}
+usage() {
+  echo 'usage: zecblock-collectors-deploy-priv check|install <release_id> <artifact_sha256> | clean <release_id>' >&2
+  exit 64
+}
+
+audit "user=${ZCD_SUDO_USER:-unknown} args=$(printf '%q ' "$@")"
+action=${1:-} release_id=${2:-} artifact_sha256=${3:-}
+case "$action" in
+  check|install) [[ $# -eq 3 ]] || usage ;;
+  clean) [[ $# -eq 2 ]] || usage ;;
+  *) usage ;;
+esac
+[[ "$release_id" =~ ^[0-9]{1,20}-[0-9]{1,6}$ ]] || die 'release id must be <run id>-<attempt>'
+staged=$STAGING_DIR/cipherscan-indexer-$release_id
+as_deploy_user() { runuser -u "$DEPLOY_USER" -- "$@"; }
+
+if [[ "$action" == clean ]]; then
+  as_deploy_user rm -f -- "$staged"
+  exit 0
+fi
+[[ "$artifact_sha256" =~ ^[0-9a-f]{64}$ ]] || die 'artifact SHA-256 must be 64 lowercase hex'
+
+owner_mode() { stat -c '%u %a' -- "$1" 2>/dev/null || stat -f '%u %Lp' -- "$1"; }
+[[ -f "$TOOL" && ! -L "$TOOL" ]] || die "$TOOL is missing or a symlink"
+read -r uid mode < <(owner_mode "$TOOL")
+[[ "$uid" == "$OWNER_UID" ]] || die "$TOOL is not owned by root"
+(( (8#$mode & 8#022) == 0 )) || die "$TOOL is group- or world-writable"
+
+work=$(mktemp -d "$WORK_ROOT/zecblock-collectors.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+# One byte over the cap is enough to notice an oversized file; the time limit
+# stops a FIFO from holding this open.
+as_deploy_user timeout -k 5 120 head -c "$((MAX_ARTIFACT_BYTES + 1))" -- "$staged" > "$work/cipherscan-indexer" \
+  || die 'cannot read the staged artifact'
+size=$(wc -c < "$work/cipherscan-indexer")
+(( size <= MAX_ARTIFACT_BYTES )) || die 'staged artifact is too large'
+
+args=(--artifact "$work/cipherscan-indexer" --sha256 "$artifact_sha256")
+[[ "$action" == install ]] || args+=(--dry-run)
+status=0
+python3 -I "$TOOL" "${args[@]}" > "$work/output" 2>&1 || status=$?
+# The caller is a CI log: leave out unit instance names. The journal keeps them.
+while IFS= read -r line; do audit "$release_id $line"; done < "$work/output"
+sed -E 's/@[^ ]*\.service/@*.service/g' "$work/output"
+audit "action=$action release=$release_id artifact=$artifact_sha256 status=$status"
+exit "$status"
