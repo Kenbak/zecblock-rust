@@ -57,6 +57,15 @@ if [[ "${TELEGRAM_ALERTS}" == "on" && ( -z "${TELEGRAM_BOT_TOKEN}" || -z "${TELE
   exit 2
 fi
 
+# A passive standby keeps the indexer inactive and disabled on purpose; do not
+# alert there (the timer should not be enabled on a standby at all). An
+# inactive unit that is still enabled is a stopped primary and still alerts.
+if [[ "$(systemctl is-active "${INDEXER_SERVICE_NAME}" 2>/dev/null || true)" == inactive \
+   && "$(systemctl is-enabled "${INDEXER_SERVICE_NAME}" 2>/dev/null || true)" == disabled ]]; then
+  echo "${INDEXER_SERVICE_NAME} is inactive and disabled (passive standby); skipping health check"
+  exit 0
+fi
+
 if [[ ! -x "${INDEXER_BIN}" ]]; then
   echo "Indexer binary is not executable: ${INDEXER_BIN}" >&2
   exit 2

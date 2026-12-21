@@ -73,8 +73,22 @@ render_dropin() {
 effective_exec() {
   systemctl show -p ExecStart --value "$UNIT_NAME" | sed -n 's/.*argv\[\]=\(.*\) ; ignore_errors=.*/\1/p' | head -1
 }
+# Dependency and path lists have no meaningful order; sort their words so a
+# reload that reorders them is not reported as a change. Exec* keep their order.
+LIST_KEYS='Names Requires Requisite Wants BindsTo PartOf Upholds RequiredBy RequisiteOf WantedBy BoundBy UpheldBy ConsistsOf Conflicts ConflictedBy Before After OnSuccess OnSuccessOf OnFailure OnFailureOf Triggers TriggeredBy PropagatesReloadTo ReloadPropagatedFrom PropagatesStopTo StopPropagatedFrom JoinsNamespaceOf Documentation RequiresMountsFor WantsMountsFor ReadWritePaths ReadOnlyPaths InaccessiblePaths ExecPaths NoExecPaths Environment SupplementaryGroups'
 unit_config() {
-  systemctl show --no-pager "$UNIT_NAME" | grep -Ev "$VOLATILE" | sed -E 's/ ; start_time=\[.*$//'
+  systemctl show --no-pager "$UNIT_NAME" | grep -Ev "$VOLATILE" | sed -E 's/ ; start_time=\[.*$//' \
+    | awk -v keys="$LIST_KEYS" '
+        BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) list[k[i]] = 1 }
+        {
+          key = $0; sub(/=.*/, "", key); value = substr($0, length(key) + 2)
+          if (key in list) {
+            m = split(value, w, " ")
+            for (i = 2; i <= m; i++) { x = w[i]; j = i - 1; while (j > 0 && w[j] > x) { w[j + 1] = w[j]; j-- } w[j + 1] = x }
+            value = ""; for (i = 1; i <= m; i++) value = value (i > 1 ? " " : "") w[i]
+          }
+          print key "=" value
+        }'
 }
 owner_mode() { stat -c '%u %a' -- "$1" 2>/dev/null || stat -f '%u %Lp' -- "$1"; }
 require_root_owned() {
@@ -183,7 +197,11 @@ if [[ $adopt == 1 ]]; then
     echo "install: adoption reverted; $UNIT_NAME is as before" >&2
   }
   verify_unchanged() {
-    [[ "$(effective_exec)" == "$before" && "$(unit_config)" == "$config_before" ]] && return 0
+    local config_now
+    config_now=$(unit_config)
+    [[ "$(effective_exec)" == "$before" && "$config_now" == "$config_before" ]] && return 0
+    echo "install: $UNIT_NAME configuration differs (< before, > after):" >&2
+    diff <(printf '%s\n' "$config_before") <(printf '%s\n' "$config_now") >&2 || true
     revert
     fail "$UNIT_NAME configuration changed during adoption"
   }
@@ -210,5 +228,10 @@ install -m 0440 ${ROOT_OWNER[@]+"${ROOT_OWNER[@]}"} "$tmpdir/sudoers" "$SUDOERS"
 visudo -c >/dev/null || { rm -f "$SUDOERS"; fail "sudoers no longer parses; grant removed"; }
 
 # --- 3. End-to-end: the deploy user reaches the helper, and check passes. ----------
-runuser -u "$DEPLOY_USER" -- sudo -n "$HELPER" check 0-0 "$(printf '0%.0s' {1..40})" "$role"
+if ! runuser -u "$DEPLOY_USER" -- sudo -n "$HELPER" check 0-0 "$(printf '0%.0s' {1..40})" "$role"; then
+  echo "install: the final check as $DEPLOY_USER failed. Everything is installed, including the" >&2
+  echo "install: sudo grant $SUDOERS. Fix the reported problem and re-run, or remove the grant:" >&2
+  echo "install:   rm -f $SUDOERS" >&2
+  exit 1
+fi
 say "done: $DEPLOY_USER can run $HELPER; check passed for $role (ExecStart unchanged: $before)"

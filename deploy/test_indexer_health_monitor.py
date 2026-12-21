@@ -163,6 +163,36 @@ class FingerprintTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn(str(binary), result.stderr)
 
+    def test_passive_standby_is_skipped_but_stopped_primary_alerts(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            commands = root / "bin"
+            commands.mkdir()
+            for name, body in {
+                "systemctl": ('#!/bin/sh\ncase "$1" in is-active) echo inactive; exit 3 ;; '
+                              'is-enabled) echo "$ENABLED"; [ "$ENABLED" = enabled ] ;; *) exit 0 ;; esac\n'),
+                "curl": '#!/bin/sh\nprintf "message\\n" >> "$MESSAGES"\n',
+                "indexer": '#!/bin/sh\necho "{\\"healthy\\":true}"\n',
+            }.items():
+                path = commands / name
+                path.write_text(body)
+                path.chmod(0o755)
+            messages = root / "messages"
+            env = {**os.environ, "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                   "INDEXER_BIN": str(commands / "indexer"), "INDEXER_MONITOR_STATE_DIR": str(root / "state"),
+                   "TELEGRAM_BOT_TOKEN": "test", "TELEGRAM_CHAT_ID": "test", "MESSAGES": str(messages),
+                   "INDEXER_METRICS_DIR": "", "ENABLED": "disabled"}
+            result = subprocess.run(["bash", str(DEPLOY / "check-indexer-health.sh")], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("skipping", result.stdout)
+            self.assertFalse(messages.exists())
+            env["ENABLED"] = "enabled"
+            result = subprocess.run(["bash", str(DEPLOY / "check-indexer-health.sh")], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(len(messages.read_text().splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

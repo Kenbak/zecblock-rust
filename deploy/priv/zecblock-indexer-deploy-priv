@@ -38,10 +38,22 @@
 set -euo pipefail
 trap '' HUP PIPE
 
+# --- fixed layout (tests replace these exact lines) ---------------------------
+SELF=/usr/local/sbin/zecblock-indexer-deploy-priv
+CONFIG=/etc/zecblock/indexer-deploy.env
+CHECKOUT=/root/cipherscan-rust
+RELEASE_PREFIX=/root/cipherscan-rust-main-
+SYSTEMD_DIR=/etc/systemd/system
+STAGING_DIR=/var/lib/zecblock-deploy/indexer-staging
+LOCK=/run/cipherscan-release-transaction.lock
+OWNER_UID=0
+MIN_FREE_KB=2097152
+# ------------------------------------------------------------------------------
+
 # Pin the environment instead of relying on sudo's env_reset.
 if [[ "${ZID_CLEAN:-}" != 1 ]]; then
   exec /usr/bin/env -i ZID_CLEAN=1 ZID_SUDO_USER="${SUDO_USER:-}" \
-    PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C /bin/bash -p "$0" "$@"
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C /bin/bash -p "$SELF" "$@"
 fi
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root LC_ALL=C
@@ -53,16 +65,6 @@ while read -r name; do
 done < <(compgen -e)
 umask 077
 
-# --- fixed layout (tests replace these exact lines) ---------------------------
-CONFIG=/etc/zecblock/indexer-deploy.env
-CHECKOUT=/root/cipherscan-rust
-RELEASE_PREFIX=/root/cipherscan-rust-main-
-SYSTEMD_DIR=/etc/systemd/system
-STAGING_DIR=/var/lib/zecblock-deploy/indexer-staging
-LOCK=/run/cipherscan-release-transaction.lock
-OWNER_UID=0
-MIN_FREE_KB=2097152
-# ------------------------------------------------------------------------------
 DEPLOY_USER=zecblock-deploy
 UNIT_NAME=cipherscan-rust.service
 UNIT=$SYSTEMD_DIR/$UNIT_NAME
@@ -221,7 +223,9 @@ require_previous_finished() {
   if mutated "$STATE_ROOT/$previous" && [[ ! -f "$STATE_ROOT/$previous/rollback.done" \
        && ! -f "$STATE_ROOT/$previous/activated" \
        && ! ( "$role" == standby && -f "$STATE_ROOT/$previous/prepared" ) ]]; then
-    die "previous release $previous is unfinished; roll it back first"
+    previous_target=$(cat "$STATE_ROOT/$previous/target" 2>/dev/null || true)
+    [[ "$previous_target" =~ ^[0-9a-f]{40}$ ]] || previous_target='<target sha>'
+    die "previous release $previous is unfinished; roll it back first: sudo -n $SELF rollback $previous $previous_target $role"
   fi
 }
 
@@ -411,7 +415,7 @@ case "$action" in
     sleep 5
     systemctl is-active --quiet "$UNIT_NAME" || die 'indexer is not active after restart'
     # The unit's own EnvironmentFile parsing, not a shell; stderr stays on the host.
-    systemd-run --quiet --wait --pipe --collect -p EnvironmentFile="$CHECKOUT/.env" \
+    systemd-run --quiet --wait --pipe --collect -p RuntimeMaxSec=60 -p EnvironmentFile="$CHECKOUT/.env" \
       -p WorkingDirectory="$CHECKOUT" "$release_dir/cipherscan-indexer" health --json \
       > "$state/health.json" 2> "$state/health.stderr" 9>&- || die "health check failed (see $state/health.stderr)"
     touch "$state/activated"

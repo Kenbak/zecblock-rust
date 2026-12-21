@@ -781,7 +781,9 @@ class HelperTests(unittest.TestCase):
         host = self.primary
         self.success(host, "prepare")
         self.stage(host, "124-1")
-        self.failed(host, "prepare", release_id="124-1")
+        result = self.failed(host, "prepare", release_id="124-1")
+        self.assertIn("roll it back first: sudo -n /usr/local/sbin/zecblock-indexer-deploy-priv "
+                      f"rollback {RELEASE_ID} {SHA} primary", result.stderr)
         self.success(host, "rollback")
         self.success(host, "prepare", release_id="124-1")
 
@@ -834,6 +836,9 @@ class HelperTests(unittest.TestCase):
         text = HELPER.read_text()
         self.assertTrue(text.startswith("#!/bin/bash -p\n"))
         self.assertIn("exec /usr/bin/env -i ZID_CLEAN=1", text)
+        self.assertIn('/bin/bash -p "$SELF" "$@"', text)
+        self.assertIn("SELF=/usr/local/sbin/zecblock-indexer-deploy-priv\n", text)
+        self.assertNotIn('"$0"', text)
         code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
         self.assertEqual([l for l in code if " git " in f" {l} " and "git \"$@\"" not in l], [])
         sourcing = re.compile(r'(^|[;&|{(]\s*|\s)(source|\.)\s+\S*\.env')
@@ -846,6 +851,7 @@ class HelperTests(unittest.TestCase):
         result = self.success(host, "activate")
         log = (host.base / "systemd-run.log").read_text()
         self.assertIn(f"EnvironmentFile={host.env_file}", log)
+        self.assertIn("-p RuntimeMaxSec=60", log)
         self.assertTrue(host.state.joinpath("health.stderr").exists())
         self.assertNotIn("healthy", result.stderr)
 

@@ -75,6 +75,10 @@ elif cmd == "show":
         print("ActiveEnterTimestamp=Mon 2026-12-21 %02d:00:00 UTC" % random.randint(0, 23))
         print("DropInPaths=" + " ".join(state["paths"]))
         print("User=root")
+        deps = ["network-online.target", "postgresql.service", "zakurad-mainnet.service", "sysinit.target"]
+        if os.environ.get("MOCK_SHUFFLE") == "1":
+            random.shuffle(deps)
+        print("After=" + " ".join(deps))
         for key, value in sorted(state["other"].items()):
             print(f"{key}={value}")
 elif cmd == "is-enabled":
@@ -182,6 +186,7 @@ class InstallHost:
         self.command("sudo", '''
             if [ "$1 $2" = "-u postgres" ]; then printf '%s\\n' "$MOCK_RECOVERY"; exit 0; fi
             printf '%s\\n' "$*" >> "$MOCK_SUDO"
+            [ "${MOCK_CHECK_FAIL:-0}" != 1 ]
         ''')
 
     def run(self, *args, **changes):
@@ -344,10 +349,24 @@ class InstallTests(unittest.TestCase):
                 result = host.run("primary", MOCK_DRIFT_ON_RELOAD=reload)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("reverted", result.stderr)
+                self.assertIn("> Environment=DRIFT=1", result.stderr)
                 self.assertEqual(host.legacy.read_text(), host.legacy_text)
                 self.assertFalse(host.managed.exists())
                 self.assertFalse(host.sudoers.exists())
                 self.assertNotIn("restart", host.calls.read_text())
+
+    def test_reordered_dependency_lists_are_not_a_change(self):
+        host = self.host()
+        result = host.run("primary", MOCK_SHUFFLE="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(host.managed.read_text(), managed_text(host.release))
+
+    def test_failed_final_check_explains_how_to_remove_the_grant(self):
+        host = self.host()
+        result = host.run("primary", MOCK_CHECK_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(host.sudoers.exists())
+        self.assertIn(f"rm -f {host.sudoers}", result.stderr)
 
     def test_second_run_is_idempotent(self):
         host = self.adopt("primary")

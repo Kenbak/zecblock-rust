@@ -108,7 +108,29 @@ systemctl show -p ExecStart -p DropInPaths cipherscan-rust.service   # must name
 
 `deploy/check-indexer-health.sh` (the optional health timer) now defaults
 `INDEXER_BIN` to the binary the unit's `ExecStart` runs, so it follows releases;
-`target/release/cipherscan-indexer` is only the fallback.
+`target/release/cipherscan-indexer` is only the fallback. Do not enable
+`cipherscan-rust-health.timer` on a passive standby. If it runs there anyway,
+it exits 0 without alerting while `cipherscan-rust.service` is inactive and
+disabled; an inactive unit that is still enabled (a stopped primary) still alerts.
+
+## Stuck transaction
+
+`prepare` refuses to start while the host's previous transaction changed
+something and was neither rolled back, activated (primary) nor prepared
+(standby), for example after a workflow run was killed before its rollback
+step. The refusal prints the command to recover, which is:
+
+```bash
+sudo -n /usr/local/sbin/zecblock-indexer-deploy-priv rollback <id> $(cat /root/cipherscan-rust/.deploy-releases/<id>/target) <role>
+```
+
+run as `zecblock-deploy` (or as root). If that rollback cannot complete, root
+restores the unit file, `cipherscan-rust.service.d/zz-zecblock-release.conf`
+and the checkout by hand from the backups in `.deploy-releases/<id>/`
+(`unit.previous`, `dropin.previous`, `source.previous`), checks
+`systemctl show -p ExecStart cipherscan-rust.service`, and then closes the
+transaction with
+`touch /root/cipherscan-rust/.deploy-releases/<id>/rollback.done /root/cipherscan-rust/.deploy-releases/<id>/closed`.
 
 ## Manual use
 
