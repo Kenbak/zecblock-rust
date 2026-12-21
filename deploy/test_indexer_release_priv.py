@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -83,6 +84,7 @@ class Host:
         self.config = self.base / "indexer-deploy.env"
         self.config.write_text(f"ROLE={role}\nREPO_URL=https://github.com/owner/repo.git\n")
         self.lock = self.base / "transaction.lock"
+        self.writer_lock = self.base / "writer.lock"
         self.state = self.root / ".deploy-releases" / RELEASE_ID
         self.calls = self.base / "systemctl.log"
         self.calls.touch()
@@ -119,6 +121,8 @@ class Host:
             "SYSTEMD_DIR=/etc/systemd/system\n": f"SYSTEMD_DIR={self.systemd}\n",
             "STAGING_DIR=/var/lib/zecblock-deploy/indexer-staging\n": f"STAGING_DIR={self.staging}\n",
             "LOCK=/run/cipherscan-release-transaction.lock\n": f"LOCK={self.lock}\n",
+            "WRITER_LOCK=/run/cipherscan-indexer.lock\n": f"WRITER_LOCK={self.writer_lock}\n",
+            "WRITER_LOCK_WAIT=30\n": "WRITER_LOCK_WAIT=${MOCK_WRITER_LOCK_WAIT:-30}\n",
             "OWNER_UID=0\n": f"OWNER_UID={os.getuid()}\n",
             "MIN_FREE_KB=2097152\n": "MIN_FREE_KB=${MOCK_MIN_FREE_KB:-1}\n",
             "MAX_ARTIFACT_BYTES=268435456\n": "MAX_ARTIFACT_BYTES=${MOCK_MAX_BYTES:-268435456}\n",
@@ -151,7 +155,23 @@ class Host:
         # macOS lacks util-linux flock; use the same inherited-FD OS lock.
         self.command("flock", textwrap.dedent('''
             import fcntl, os, pathlib, sys, time
-            assert sys.argv[1:] == ["-x", "-w", "120", "9"]
+            args = sys.argv[1:]
+            if len(args) == 5 and args[:2] == ["-x", "-w"] and args[4] == "true":
+                # Writer-lock wait: take and release the lock on the path.
+                deadline = time.monotonic() + float(args[2])
+                with open(args[3], "a") as lock:
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise SystemExit(1)
+                            time.sleep(0.01)
+                with open(os.environ["MOCK_CALLS"], "a") as calls:
+                    calls.write("writer-lock " + args[3] + "\\n")
+                raise SystemExit(0)
+            assert args == ["-x", "-w", "120", "9"]
             deadline = time.monotonic() + float(os.environ.get("MOCK_LOCK_TIMEOUT", "120"))
             while True:
                 try:
@@ -209,7 +229,8 @@ class Host:
               show)
                 printf '{ path=/usr/bin/flock ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] }\\n' \\
                   "$(cat "$MOCK_LOADED")" ;;
-              restart)
+              stop) ;;
+              start)
                 if [ -n "${MOCK_PAUSE_RESTART:-}" ]; then
                   "$MOCK_PYTHON" "$MOCK_PAUSE_SCRIPT" "$MOCK_PAUSE_RESTART"
                 fi
@@ -303,7 +324,11 @@ class Host:
                 f"{LOCK_CMD} {self.old_release}/cipherscan-indexer live", ["cipherscan-rust-main-ccccccc"])
 
     def restarts(self):
-        return self.calls.read_text().count("restart cipherscan-rust.service")
+        return self.calls.read_text().splitlines().count("start cipherscan-rust.service")
+
+    def service_changes(self):
+        return [line for line in self.calls.read_text().splitlines()
+                if line.split(" ")[0] in ("stop", "start", "restart")]
 
 
 class HelperTests(unittest.TestCase):
@@ -370,7 +395,7 @@ class HelperTests(unittest.TestCase):
             self.success(host, "check")
             self.assert_original(host)
             self.assertFalse(host.state.exists())
-            self.assertNotIn("restart", host.calls.read_text())
+            self.assertEqual(host.service_changes(), [])
             self.assertNotIn("daemon-reload", host.calls.read_text())
 
     def test_role_change_active_or_enabled_standby_rejected_before_mutation(self):
@@ -449,11 +474,11 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(host.loaded.read_text().strip(),
                          f"{LOCK_CMD} {host.new_release}/cipherscan-indexer live")
         self.assertEqual(host.unit.read_text(), "candidate unit\n")
-        self.assertNotIn("restart", host.calls.read_text())
+        self.assertEqual(host.service_changes(), [])
         self.success(host, "check")
         self.failed(host, "activate")
         self.failed(host, "migrate")
-        self.assertNotIn("restart", host.calls.read_text())
+        self.assertEqual(host.service_changes(), [])
         self.assertFalse(host.migrations_log.exists())
 
     def test_identical_existing_release_is_reused_and_kept_on_rollback(self):
@@ -577,6 +602,51 @@ class HelperTests(unittest.TestCase):
             self.failed(self.primary, "prepare", MOCK_LOCK_TIMEOUT="0.05")
         self.assert_original(self.primary)
         self.assertFalse(self.primary.state.exists())
+
+    # --- writer lock around the restart ---------------------------------------
+
+    def test_activation_stops_waits_for_writer_lock_then_starts(self):
+        host = self.primary
+        self.success(host, "prepare")
+        self.success(host, "migrate")
+        with host.writer_lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            released = threading.Timer(0.3, lambda: fcntl.flock(lock, fcntl.LOCK_UN))
+            released.start()
+            self.success(host, "activate")
+            released.join()
+        self.assertEqual([line.split(" ")[0] for line in host.calls.read_text().splitlines()
+                          if line.split(" ")[0] in ("stop", "writer-lock", "start", "restart")],
+                         ["stop", "writer-lock", "start"])
+        self.assertTrue(host.state.joinpath("activated").exists())
+
+    def test_activation_refuses_to_start_while_writer_lock_stays_held(self):
+        host = self.primary
+        self.success(host, "prepare")
+        with host.writer_lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.failed(host, "activate", MOCK_WRITER_LOCK_WAIT="0.2")
+        self.assertIn("writer lock still held", result.stderr)
+        self.assertEqual(host.service_changes(), ["stop cipherscan-rust.service"])
+        self.assertTrue(host.state.joinpath("restart.attempted").exists())
+        self.success(host, "rollback")
+        self.assert_original(host)
+        self.assertEqual(host.restarts(), 1)
+
+    def test_rollback_restart_also_waits_for_writer_lock(self):
+        host = self.primary
+        self.success(host, "prepare")
+        self.failed(host, "activate", MOCK_HEALTH="/usr/bin/false")
+        before = len(host.calls.read_text().splitlines())
+        self.success(host, "rollback")
+        after = [line.split(" ")[0] for line in host.calls.read_text().splitlines()[before:]
+                 if line.split(" ")[0] in ("stop", "writer-lock", "start", "restart")]
+        self.assertEqual(after, ["stop", "writer-lock", "start"])
+        self.assert_original(host)
+
+    def test_helper_never_uses_systemctl_restart(self):
+        code = [line for line in HELPER.read_text().splitlines() if not line.lstrip().startswith("#")]
+        self.assertFalse([line for line in code if "systemctl restart" in line])
 
     # --- failure and rollback -------------------------------------------------
 
@@ -744,7 +814,7 @@ class HelperTests(unittest.TestCase):
         self.failed(host, "prepare", release_id="100-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
         self.failed(host, "rollback", release_id="100-1", sha=SHA)
         self.assertEqual(host.dropin.read_text(), live)
-        self.assertNotIn("restart", host.calls.read_text())
+        self.assertEqual(host.service_changes(), [])
 
     def test_superseded_transaction_is_closed(self):
         host = self.primary
@@ -877,7 +947,7 @@ class HelperTests(unittest.TestCase):
         self.success(self.standby, "rollback")
         self.success(self.standby, "rollback")
         self.assert_original(self.standby)
-        self.assertNotIn("restart", self.standby.calls.read_text())
+        self.assertEqual(self.standby.service_changes(), [])
 
 
 class InstallScriptTests(unittest.TestCase):

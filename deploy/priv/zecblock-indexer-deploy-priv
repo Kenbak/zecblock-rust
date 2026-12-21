@@ -46,6 +46,8 @@ RELEASE_PREFIX=/root/cipherscan-rust-main-
 SYSTEMD_DIR=/etc/systemd/system
 STAGING_DIR=/var/lib/zecblock-deploy/indexer-staging
 LOCK=/run/cipherscan-release-transaction.lock
+WRITER_LOCK=/run/cipherscan-indexer.lock
+WRITER_LOCK_WAIT=30
 OWNER_UID=0
 MIN_FREE_KB=2097152
 # ------------------------------------------------------------------------------
@@ -72,6 +74,17 @@ DROPIN=$SYSTEMD_DIR/$UNIT_NAME.d/zz-zecblock-release.conf
 STATE_ROOT=$CHECKOUT/.deploy-releases
 WRITER_LOCK_CMD='/usr/bin/flock -n /run/cipherscan-indexer.lock'
 MAX_ARTIFACT_BYTES=268435456
+
+# The unit's ExecStart takes the writer lock with `flock -n`, which exits 1
+# without a word if the lock is still held. `systemctl restart` can start the
+# new writer before the lock is free (release 50805333245-1 failed that way),
+# so stop, wait for the lock, then start.
+restart_writer() {
+  systemctl stop "$UNIT_NAME"
+  flock -x -w "$WRITER_LOCK_WAIT" "$WRITER_LOCK" true 9>&- \
+    || die "writer lock still held ${WRITER_LOCK_WAIT}s after stopping $UNIT_NAME"
+  systemctl start "$UNIT_NAME"
+}
 
 audit() { logger -t zecblock-indexer-deploy-priv -- "$*" 2>/dev/null || true; }
 die() {
@@ -411,7 +424,7 @@ case "$action" in
     [[ "$(effective_exec)" == "$(exec_line "$release_dir")" ]] || die 'unit does not run the release'
     # Even a failing restart can stop the old writer and needs recovery.
     touch "$state/restart.attempted"
-    systemctl restart "$UNIT_NAME"
+    restart_writer
     sleep 5
     systemctl is-active --quiet "$UNIT_NAME" || die 'indexer is not active after restart'
     # The unit's own EnvironmentFile parsing, not a shell; stderr stays on the host.
@@ -446,7 +459,8 @@ case "$action" in
         fi
         if [[ -f "$state/restart.attempted" ]]; then
           [[ "$role" == primary ]] || die 'standby restart recorded'
-          systemctl restart "$UNIT_NAME"
+          restart_writer
+          sleep 5
           systemctl is-active --quiet "$UNIT_NAME" || die 'indexer is not active after rollback'
         fi
         if [[ -f "$state/release.created" ]]; then
