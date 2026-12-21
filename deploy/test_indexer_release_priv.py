@@ -7,6 +7,7 @@ systemd, PostgreSQL, git, runuser and flock replaced by small fakes.
 import fcntl
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,8 +43,14 @@ class Host:
         self.base = Path(base) / role
         self.root = self.base / "checkout"
         (self.root / "deploy").mkdir(parents=True)
+        (self.root / ".git").mkdir()
+        (self.root / "schema").mkdir()
+        for path in [self.root, self.root / ".git", self.root / "deploy", self.root / "schema"]:
+            path.chmod(0o755)
         (self.root / "deploy/cipherscan-rust.service").write_text("candidate unit\n")
-        (self.root / ".env").write_text("DATABASE_URL=postgres://writer:secret@localhost/cipherscan\n")
+        self.env_file = self.root / ".env"
+        self.env_file.write_text("DATABASE_URL=postgres://writer:secret@localhost:5432/cipherscan?sslmode=disable\n")
+        self.env_file.chmod(0o600)
         self.head = self.root / ".mock-head"
         self.head.write_text(OLD_SHA + "\n")
         self.migrations_log = self.base / "migrations.log"
@@ -96,7 +103,9 @@ class Host:
                         MOCK_ENABLED="enabled" if role == "primary" else "disabled",
                         REAL_CP=shutil.which("cp"), REAL_MV=shutil.which("mv"),
                         REAL_INSTALL=shutil.which("install"), MOCK_PYTHON=sys.executable,
-                        MOCK_HEALTH=str(self.bin / "health"))
+                        MOCK_HEALTH=str(self.bin / "health"), MOCK_LOGGER=str(self.base / "audit.log"),
+                        MOCK_SYSTEMD_RUN=str(self.base / "systemd-run.log"), ZID_CLEAN="1")
+        self.audit = self.base / "audit.log"
         self.make_commands()
 
     def patched_helper(self):
@@ -110,9 +119,9 @@ class Host:
             "SYSTEMD_DIR=/etc/systemd/system\n": f"SYSTEMD_DIR={self.systemd}\n",
             "STAGING_DIR=/var/lib/zecblock-deploy/indexer-staging\n": f"STAGING_DIR={self.staging}\n",
             "LOCK=/run/cipherscan-release-transaction.lock\n": f"LOCK={self.lock}\n",
-            # A synthetic ELF header cannot run; check the health call separately.
-            '"$release_dir/cipherscan-indexer" health --json':
-                '"$MOCK_HEALTH" "$release_dir/cipherscan-indexer" health --json',
+            "OWNER_UID=0\n": f"OWNER_UID={os.getuid()}\n",
+            "MIN_FREE_KB=2097152\n": "MIN_FREE_KB=${MOCK_MIN_FREE_KB:-1}\n",
+            "MAX_ARTIFACT_BYTES=268435456\n": "MAX_ARTIFACT_BYTES=${MOCK_MAX_BYTES:-268435456}\n",
         }
         for old, new in replacements.items():
             assert text.count(old) == 1, old
@@ -163,11 +172,29 @@ class Host:
               *) echo replication ;;
             esac
         ''')
-        self.command("psql", '''
-            case "$*" in
-              *current_database*) printf '%s\\n' "${MOCK_DB_NAME:-cipherscan}" ;;
-              *) exit 99 ;;
-            esac
+        self.command("psql", "exit 99\n")
+        self.command("logger", 'shift 2; printf "%s\\n" "$*" >> "$MOCK_LOGGER"\n')
+        # coreutils timeout: honour the limit (MOCK_TIMEOUT shortens it).
+        self.command("timeout", textwrap.dedent('''
+            import os, subprocess, sys
+            args = sys.argv[1:]
+            assert args[:2] == ["-k", "5"], args
+            limit = float(os.environ.get("MOCK_TIMEOUT", args[2]))
+            child = subprocess.Popen(args[3:])
+            try:
+                sys.exit(child.wait(timeout=limit))
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                sys.exit(124)
+        '''), interpreter=sys.executable)
+        # A synthetic ELF header cannot run: systemd-run hands it to the health fake.
+        self.command("systemd-run", '''
+            printf '%s\\n' "$*" >> "$MOCK_SYSTEMD_RUN"
+            while [ "${1#-}" != "$1" ]; do
+              case "$1" in -p) shift 2 ;; *) shift ;; esac
+            done
+            exec "$MOCK_HEALTH" "$@"
         ''')
         # daemon-reload loads the last non-empty ExecStart of the managed drop-in.
         self.command("systemctl", '''
@@ -203,6 +230,7 @@ class Host:
         self.command("git", '''
             if [ "$1" = -C ]; then cd "$2"; shift 2; fi
             printf '%s\\n' "$*" >> "$MOCK_GIT"
+            env | grep -E '^(GIT_|PG)' | sort | sed 's/^/env /' >> "$MOCK_GIT" || true
             case "$1" in
               diff) [ "${MOCK_DIRTY:-0}" != 1 ] ;;
               fetch) [ "${MOCK_FETCH_FAIL:-0}" != 1 ] ;;
@@ -259,6 +287,7 @@ class Host:
         """Forget one attempt's state so a subtest can retry the same release id."""
         if self.state.exists():
             shutil.rmtree(self.state)
+        (self.root / ".deploy-releases" / "current").unlink(missing_ok=True)
         self.staged.write_bytes(self.artifact)
         self.calls.write_text("")
 
@@ -397,7 +426,7 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(host.staged.exists())
         self.assertIn("fetch --quiet --no-tags https://github.com/owner/repo.git refs/heads/main",
                       host.git_log.read_text())
-        self.assertIn(f"cat -- {host.staged}", host.runuser_log.read_text())
+        self.assertIn(f"head -c 268435457 -- {host.staged}", host.runuser_log.read_text())
         self.assertEqual(host.restarts(), 0)
 
         self.success(host, "migrate")
@@ -487,7 +516,10 @@ class HelperTests(unittest.TestCase):
         self.failed(host, "migrate", MOCK_UNTRACKED="1")
         self.failed(host, "migrate", MOCK_DIRTY="1")
         self.failed(host, "migrate", MOCK_RECOVERY="t")
-        self.failed(host, "migrate", MOCK_DB_NAME="x; DROP")
+        for url in ["postgres://u:p@h/x;DROP", "dbname=cipherscan", "postgres://u:p@h/"]:
+            host.env_file.write_text(f"DATABASE_URL={url}\n")
+            self.failed(host, "migrate")
+        host.env_file.write_text("DATABASE_URL=postgres://u:p@h/cipherscan\n")
         host.head.write_text(OTHER_SHA + "\n")
         self.failed(host, "migrate")
         self.assertFalse(host.migrations_log.exists())
@@ -646,29 +678,193 @@ class HelperTests(unittest.TestCase):
         self.assertFalse(self.primary.state.joinpath("rollback.done").exists())
         self.assertEqual(self.primary.restarts(), 1)
 
-    def test_foreign_or_older_transactions_cannot_be_rolled_back_or_activated(self):
+    def stage(self, host, release_id):
+        host.staging.joinpath("cipherscan-indexer-" + release_id).write_bytes(host.artifact)
+
+    def two_releases(self, host):
+        """100-1 deploys SHA, then 200-1 deploys OTHER_SHA; both activated."""
+        self.stage(host, "100-1")
+        self.success(host, "prepare", release_id="100-1", sha=SHA)
+        self.success(host, "activate", release_id="100-1", sha=SHA)
+        self.stage(host, "200-1")
+        self.success(host, "prepare", release_id="200-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
+        self.success(host, "activate", release_id="200-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
+        live = Path(host.prefix + OTHER_SHA[:7])
+        return (host.dropin.read_text(), host.loaded.read_text(), host.head.read_text(), live)
+
+    def test_legacy_state_directories_cannot_be_rolled_back(self):
         host = self.primary
-        # A state directory left by the pre-helper workflow (no marker).
         legacy = host.root / ".deploy-releases" / "48006324985-2"
         legacy.mkdir(parents=True)
-        for marker in ["source.changed", "unit.changed", "restart.attempted"]:
+        for marker in ["source.changed", "unit.changed", "binary.changed", "restart.attempted"]:
             legacy.joinpath(marker).touch()
         legacy.joinpath("source.previous").write_text(OTHER_SHA + "\n")
         legacy.joinpath("unit.previous").write_text("ancient unit\n")
         self.failed(host, "rollback", release_id="48006324985-2")
+        self.failed(host, "activate", release_id="48006324985-2")
         self.assert_original(host)
         self.assertEqual(host.restarts(), 0)
-        # An older helper transaction is superseded by the next prepare.
+
+    def test_replayed_release_id_cannot_take_over_and_roll_back(self):
+        # Review PoC A: re-preparing an old id used to repoint `current` at it,
+        # after which rollback restored that release's backups and restarted.
+        host = self.primary
+        live = self.two_releases(host)
+        restarts = host.restarts()
+        self.stage(host, "100-1")
+        self.failed(host, "prepare", release_id="100-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
+        self.assertEqual((host.root / ".deploy-releases/current").read_text().strip(), "200-1")
+        for sha in [SHA, OTHER_SHA, "d" * 40]:
+            self.failed(host, "rollback", release_id="100-1", sha=sha)
+        self.assertEqual((host.dropin.read_text(), host.loaded.read_text(), host.head.read_text()), live[:3])
+        self.assertEqual(host.restarts(), restarts)
+        self.assertTrue(live[3].joinpath("cipherscan-indexer").exists())
+
+    def test_replayed_release_id_cannot_activate_an_older_build(self):
+        # Review PoC A2: activate <old id> <current HEAD> repointed the unit at
+        # the old release's binary.
+        for host in [self.primary]:
+            live = self.two_releases(host)
+            restarts = host.restarts()
+            self.stage(host, "100-1")
+            self.failed(host, "prepare", release_id="100-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
+            self.failed(host, "activate", release_id="100-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
+            self.failed(host, "activate", release_id="100-1", sha=SHA)
+            self.failed(host, "migrate", release_id="100-1", sha=SHA)
+            self.assertEqual((host.dropin.read_text(), host.loaded.read_text(), host.head.read_text()), live[:3])
+            self.assertEqual(host.restarts(), restarts)
+
+    def test_standby_replay_cannot_repoint_the_passive_unit(self):
+        host = self.standby
+        self.stage(host, "100-1")
+        self.success(host, "prepare", release_id="100-1", sha=SHA)
+        self.stage(host, "200-1")
+        self.success(host, "prepare", release_id="200-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
+        live = host.dropin.read_text()
+        self.failed(host, "prepare", release_id="100-1", sha=OTHER_SHA, MOCK_REMOTE_SHA=OTHER_SHA)
+        self.failed(host, "rollback", release_id="100-1", sha=SHA)
+        self.assertEqual(host.dropin.read_text(), live)
+        self.assertNotIn("restart", host.calls.read_text())
+
+    def test_superseded_transaction_is_closed(self):
+        host = self.primary
+        self.two_releases(host)
+        state = host.root / ".deploy-releases"
+        self.assertTrue(state.joinpath("100-1", "closed").exists())
+        self.assertFalse(state.joinpath("200-1", "closed").exists())
+        # The latest one can still be rolled back (a failed Verify step).
+        self.success(host, "rollback", release_id="200-1", sha=OTHER_SHA)
+        self.assertEqual(host.dropin.read_text(), dropin(Path(host.prefix + SHA[:7])))
+        self.assertTrue(state.joinpath("200-1", "closed").exists())
+        self.failed(host, "activate", release_id="200-1", sha=OTHER_SHA)
+
+    def test_rollback_needs_the_recorded_target_and_keeps_foreign_releases(self):
+        # Review PoC B: rollback with another target sha deleted that release.
+        host = self.primary
+        other = Path(host.prefix + "ddddddd")
+        other.mkdir()
+        other.joinpath("cipherscan-indexer").write_bytes(b"x")
         self.success(host, "prepare")
-        host.staged = host.staging / "cipherscan-indexer-124-1"
-        host.staged.write_bytes(host.artifact)
-        result = host.invoke("prepare", release_id="124-1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.failed(host, "activate")
-        self.failed(host, "migrate")
-        self.failed(host, "rollback")
-        self.assertEqual(host.restarts(), 0)
-        self.assertEqual(host.dropin.read_text(), dropin(host.old_release))
+        self.failed(host, "rollback", sha="d" * 40)
+        self.assertTrue(other.joinpath("cipherscan-indexer").exists())
+        self.assertTrue(host.new_release.joinpath("cipherscan-indexer").exists())
+        self.success(host, "rollback")
+        self.assertTrue(other.joinpath("cipherscan-indexer").exists())
+        self.assert_original_except(host, ["cipherscan-rust-main-ccccccc", "cipherscan-rust-main-ddddddd"])
+
+    def assert_original_except(self, host, releases):
+        original = list(host.original())
+        original[-1] = releases
+        self.assertEqual(host.snapshot(), tuple(original))
+
+    def test_unfinished_previous_transaction_blocks_new_prepare(self):
+        host = self.primary
+        self.success(host, "prepare")
+        self.stage(host, "124-1")
+        self.failed(host, "prepare", release_id="124-1")
+        self.success(host, "rollback")
+        self.success(host, "prepare", release_id="124-1")
+
+    def test_staged_artifact_read_is_bounded_in_size_and_time(self):
+        host = self.primary
+        host.staged.write_bytes(host.artifact + b"x" * 64)
+        self.failed(host, "prepare", MOCK_MAX_BYTES=str(len(host.artifact) + 10))
+        self.assertFalse(host.state.joinpath("candidate").exists())
+        self.success(host, "rollback")
+        self.assert_original(host)
+        host.reset_attempt()
+        host.staged.unlink()
+        os.mkfifo(host.staged)
+        started = time.monotonic()
+        self.failed(host, "prepare", MOCK_TIMEOUT="1")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertFalse(host.state.joinpath("candidate").exists())
+        self.assert_original(host)
+
+    def test_low_free_space_refuses_before_mutation(self):
+        self.failed(self.primary, "prepare", MOCK_MIN_FREE_KB=str(2 ** 62))
+        self.assertFalse(self.primary.state.exists())
+        self.assert_original(self.primary)
+
+    def test_checkout_ownership_and_modes_are_enforced(self):
+        host = self.primary
+        for path, mode in [(host.root, 0o775), (host.root / ".git", 0o757),
+                           (host.root / "deploy", 0o775), (host.root / "schema", 0o777),
+                           (host.env_file, 0o644)]:
+            with self.subTest(path=path.name, mode=oct(mode)):
+                before = path.stat().st_mode & 0o777
+                path.chmod(mode)
+                self.failed(host, "check")
+                self.failed(host, "prepare")
+                path.chmod(before)
+                self.assertFalse(host.state.exists())
+        (host.root / "schema").rmdir()
+        (host.root / "schema").symlink_to(host.base)
+        self.failed(host, "check")
+
+    def test_environment_is_pinned_for_git_and_dotenv_is_never_executed(self):
+        host = self.primary
+        self.success(host, "prepare", GIT_DIR="/evil", GIT_CONFIG_GLOBAL="/evil", PGHOST="evil")
+        log = host.git_log.read_text()
+        self.assertIn("env GIT_CONFIG_NOSYSTEM=1", log)
+        self.assertIn("env GIT_CONFIG_GLOBAL=/dev/null", log)
+        self.assertIn("env GIT_TERMINAL_PROMPT=0", log)
+        self.assertNotIn("/evil", log)
+        self.assertNotIn("PGHOST", log)
+        text = HELPER.read_text()
+        self.assertTrue(text.startswith("#!/bin/bash -p\n"))
+        self.assertIn("exec /usr/bin/env -i ZID_CLEAN=1", text)
+        code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+        self.assertEqual([l for l in code if " git " in f" {l} " and "git \"$@\"" not in l], [])
+        sourcing = re.compile(r'(^|[;&|{(]\s*|\s)(source|\.)\s+\S*\.env')
+        self.assertEqual([l for l in code if sourcing.search(l)], [])
+        self.assertEqual([l for l in code if re.search(r'(^|\s)(source|eval)\s', l)], [])
+
+    def test_health_runs_with_systemd_environment_file_and_keeps_stderr_on_host(self):
+        host = self.primary
+        self.success(host, "prepare")
+        result = self.success(host, "activate")
+        log = (host.base / "systemd-run.log").read_text()
+        self.assertIn(f"EnvironmentFile={host.env_file}", log)
+        self.assertTrue(host.state.joinpath("health.stderr").exists())
+        self.assertNotIn("healthy", result.stderr)
+
+    def test_every_invocation_is_audited(self):
+        host = self.primary
+        self.success(host, "check")
+        self.failed(host, "prepare", "0" * 64)
+        log = host.audit.read_text()
+        self.assertIn(f"action=check release={RELEASE_ID} target={SHA} role=primary artifact=-", log)
+        self.assertIn("action=prepare", log)
+        self.assertIn("refused: artifact SHA-256 differs", log)
+
+    def test_empty_release_directory_is_treated_as_absent(self):
+        host = self.primary
+        host.new_release.mkdir()
+        self.success(host, "prepare")
+        self.assertTrue(host.state.joinpath("release.created").exists())
+        self.success(host, "rollback")
+        self.assert_original(host)
 
     def test_successful_standby_prepare_and_idempotent_rollback_never_start_writer(self):
         self.success(self.standby, "prepare")

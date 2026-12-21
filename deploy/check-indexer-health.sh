@@ -1,7 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-INDEXER_BIN="${INDEXER_BIN:-/root/cipherscan-rust/target/release/cipherscan-indexer}"
+INDEXER_SERVICE_NAME="${INDEXER_SERVICE_NAME:-cipherscan-rust.service}"
+# Default: the build the indexer unit runs. Releases install it under
+# /root/cipherscan-rust-main-<sha7>/ (deploy/priv), so target/release is stale;
+# it stays only as the fallback when the unit's ExecStart names no indexer.
+indexer_from_unit() {
+  local argv word
+  argv="$(systemctl show -p ExecStart --value "${INDEXER_SERVICE_NAME}" 2>/dev/null \
+    | sed -n 's/.*argv\[\]=\(.*\) ; ignore_errors=.*/\1/p' | head -1)"
+  for word in ${argv}; do
+    if [[ "${word}" == /* && "${word##*/}" == cipherscan-indexer ]]; then
+      printf '%s\n' "${word}"
+      return 0
+    fi
+  done
+  return 1
+}
+if [[ -z "${INDEXER_BIN:-}" ]]; then
+  INDEXER_BIN="$(indexer_from_unit || echo /root/cipherscan-rust/target/release/cipherscan-indexer)"
+fi
 STATE_DIR="${INDEXER_MONITOR_STATE_DIR:-/var/lib/cipherscan-rust-monitor}"
 STATE_FILE="${STATE_DIR}/health-alert-state.env"
 MAX_LAG="${INDEXER_MAX_LAG:-3}"
@@ -10,7 +28,6 @@ MAX_HEARTBEAT_AGE_SECONDS="${INDEXER_MAX_HEARTBEAT_AGE_SECONDS:-600}"
 ALERT_COOLDOWN_SECONDS="${INDEXER_ALERT_COOLDOWN_SECONDS:-1800}"
 HEALTH_TIMEOUT_SECONDS="${INDEXER_HEALTH_TIMEOUT_SECONDS:-45}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-INDEXER_SERVICE_NAME="${INDEXER_SERVICE_NAME:-cipherscan-rust.service}"
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 TELEGRAM_API_BASE="${TELEGRAM_API_BASE:-https://api.telegram.org}"

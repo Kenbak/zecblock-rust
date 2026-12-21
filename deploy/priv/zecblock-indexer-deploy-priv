@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -p
 # Installed by deploy/priv/install.sh as /usr/local/sbin/zecblock-indexer-deploy-priv
 # (root 0755). The only root actions the zecblock-deploy user may run for an
 # indexer release, through sudo (/etc/sudoers.d/zecblock-indexer-deploy).
@@ -19,19 +19,38 @@
 # - Source, the unit file and migrations come from a root-owned checkout that
 #   this script fetches itself from REPO_URL and resets only to target_sha
 #   when that is the current main commit there. Nothing the deploy user
-#   writes is read from the checkout.
+#   writes is read from the checkout, and .env is never executed.
 # - The binary is the one file the deploy user supplies. It is read with the
 #   deploy user's own permissions (so a symlink cannot reach root-only files),
-#   copied into a root-owned directory, and accepted only if it is an x86-64
-#   ELF whose SHA-256 equals <artifact_sha256>. The checksum guards the
-#   transfer; it comes from the same caller, so it does not make the deploy key
-#   less than root-equivalent while the indexer itself runs as root.
+#   size-capped and time-limited, copied into a root-owned directory, and
+#   accepted only if it is an x86-64 ELF whose SHA-256 equals <artifact_sha256>.
+#   The checksum guards the transfer; it comes from the same caller, so it does
+#   not make the deploy key less than root-equivalent while the indexer itself
+#   runs as root.
 # - Each release lives in its own root-owned /root/cipherscan-rust-main-<sha7>
 #   directory; the unit runs it through one managed drop-in. Release
-#   directories are never rewritten, so rollback restores the drop-in, the unit
-#   file and the checkout and restarts nothing that was not restarted.
+#   directories are never rewritten.
+# - A release id is used once: `prepare` creates its state directory
+#   atomically and records the target, artifact and release directory there.
+#   migrate/activate/rollback act only on the host's latest transaction, only
+#   for the recorded target, and never on a closed (superseded or rolled back)
+#   one, so the key cannot replay older backups or binaries.
 set -euo pipefail
+trap '' HUP PIPE
+
+# Pin the environment instead of relying on sudo's env_reset.
+if [[ "${ZID_CLEAN:-}" != 1 ]]; then
+  exec /usr/bin/env -i ZID_CLEAN=1 ZID_SUDO_USER="${SUDO_USER:-}" \
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C /bin/bash -p "$0" "$@"
+fi
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root LC_ALL=C
+unset IFS CDPATH
+while read -r name; do
+  case "$name" in
+    GIT_*|PG*|LD_*|BASH_ENV|ENV|PYTHON*|PERL*) unset "$name" ;;
+  esac
+done < <(compgen -e)
 umask 077
 
 # --- fixed layout (tests replace these exact lines) ---------------------------
@@ -41,6 +60,8 @@ RELEASE_PREFIX=/root/cipherscan-rust-main-
 SYSTEMD_DIR=/etc/systemd/system
 STAGING_DIR=/var/lib/zecblock-deploy/indexer-staging
 LOCK=/run/cipherscan-release-transaction.lock
+OWNER_UID=0
+MIN_FREE_KB=2097152
 # ------------------------------------------------------------------------------
 DEPLOY_USER=zecblock-deploy
 UNIT_NAME=cipherscan-rust.service
@@ -50,11 +71,18 @@ STATE_ROOT=$CHECKOUT/.deploy-releases
 WRITER_LOCK_CMD='/usr/bin/flock -n /run/cipherscan-indexer.lock'
 MAX_ARTIFACT_BYTES=268435456
 
-die() { printf 'zecblock-indexer-deploy-priv: %s\n' "$*" >&2; exit 1; }
+audit() { logger -t zecblock-indexer-deploy-priv -- "$*" 2>/dev/null || true; }
+die() {
+  printf 'zecblock-indexer-deploy-priv: %s\n' "$*" >&2
+  audit "refused: $*"
+  exit 1
+}
 usage() {
   echo 'usage: zecblock-indexer-deploy-priv check|prepare|migrate|activate|status|rollback <release_id> <target_sha> <role> [<artifact_sha256>]' >&2
   exit 64
 }
+
+audit "user=${ZID_SUDO_USER:-unknown} args=$(printf '%q ' "$@")"
 
 config_value() { sed -n "s/^$1=//p" "$CONFIG" | tail -1; }
 
@@ -67,6 +95,7 @@ REPO_URL=$(config_value REPO_URL)
 
 [[ $# -ge 4 && $# -le 5 ]] || usage
 action=$1 release_id=$2 target_sha=$3 role=$4 artifact_sha256=${5:-}
+case "$action" in check|prepare|migrate|activate|status|rollback) ;; *) usage ;; esac
 [[ "$release_id" =~ ^[0-9]{1,20}-[0-9]{1,6}$ ]] || die 'release id must be <run id>-<attempt>'
 [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]] || die 'target sha must be a full lowercase commit id'
 [[ "$role" == "$ROLE" ]] || die "role argument '$role' differs from this host's configured role"
@@ -75,10 +104,33 @@ if [[ "$action" == prepare ]]; then
 else
   [[ -z "$artifact_sha256" ]] || usage
 fi
+audit "user=${ZID_SUDO_USER:-unknown} action=$action release=$release_id target=$target_sha role=$role artifact=${artifact_sha256:--}"
 
 state=$STATE_ROOT/$release_id
 staged=$STAGING_DIR/cipherscan-indexer-$release_id
 release_dir=$RELEASE_PREFIX${target_sha:0:7}
+
+g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git "$@"; }
+
+owner_mode() { stat -c '%u %a' -- "$1" 2>/dev/null || stat -f '%u %Lp' -- "$1"; }
+# Root-owned (OWNER_UID), not a symlink, not writable by group or others.
+require_root_owned() {
+  local uid mode
+  [[ -e "$1" && ! -L "$1" ]] || die "$1 is missing or a symlink"
+  read -r uid mode < <(owner_mode "$1")
+  [[ "$uid" == "$OWNER_UID" ]] || die "$1 is not owned by root"
+  (( (8#$mode & 8#022) == 0 )) || die "$1 is group- or world-writable"
+}
+check_checkout_tree() {
+  local path uid mode
+  for path in "$CHECKOUT" "$CHECKOUT/.git" "$CHECKOUT/deploy" "$CHECKOUT/schema"; do
+    require_root_owned "$path"
+  done
+  [[ -f "$CHECKOUT/.env" && ! -L "$CHECKOUT/.env" ]] || die "$CHECKOUT/.env is missing or a symlink"
+  read -r uid mode < <(owner_mode "$CHECKOUT/.env")
+  [[ "$uid" == "$OWNER_UID" && "$mode" == 600 ]] || die "$CHECKOUT/.env must be root 0600"
+  if [[ -e "$STATE_ROOT" ]]; then require_root_owned "$STATE_ROOT"; fi
+}
 
 exec_line() { printf '%s %s/cipherscan-indexer live' "$WRITER_LOCK_CMD" "$1"; }
 render_dropin() {
@@ -126,20 +178,51 @@ check_role() {
 
 require_target_checkout() {
   cd "$CHECKOUT"
-  [[ "$(git rev-parse HEAD)" == "$target_sha" ]] || die 'checkout is not at the target commit'
-  git diff --quiet || die 'checkout has local changes'
-  git diff --cached --quiet || die 'checkout has staged changes'
-  [[ -z "$(git status --porcelain --untracked-files=all -- schema deploy)" ]] \
+  [[ "$(g rev-parse HEAD)" == "$target_sha" ]] || die 'checkout is not at the target commit'
+  g diff --quiet || die 'checkout has local changes'
+  g diff --cached --quiet || die 'checkout has staged changes'
+  [[ -z "$(g status --porcelain --untracked-files=all -- schema deploy)" ]] \
     || die 'checkout has untracked files under schema/ or deploy/'
 }
 
-# Only the latest transaction this helper started on this host may be
-# migrated, activated or rolled back: an older or foreign state directory
-# (including those of the pre-helper workflow) can never downgrade the host.
-require_current_transaction() {
+require_free_space() {
+  local dir avail
+  for dir in "$CHECKOUT" "$(dirname "$RELEASE_PREFIX")"; do
+    avail=$(df -Pk "$dir" | awk 'NR==2 {print $4}')
+    [[ "$avail" =~ ^[0-9]+$ && "$avail" -ge "$MIN_FREE_KB" ]] || die "less than $MIN_FREE_KB KiB free under $dir"
+  done
+}
+
+recorded() { cat "$state/$1" 2>/dev/null || true; }
+mutated() {
+  local dir=$1
+  [[ -f "$dir/source.changed" || -f "$dir/unit.changed" || -f "$dir/dropin.changed" \
+     || -f "$dir/release.created" || -f "$dir/restart.attempted" ]]
+}
+# migrate/activate/rollback: only this host's latest open transaction, and only
+# for the target and release directory recorded when it was prepared.
+require_transaction() {
   [[ -f "$state/helper-transaction" ]] || die "release $release_id was not prepared by this helper"
+  [[ ! -f "$state/closed" ]] || die "release $release_id is closed (superseded or rolled back)"
   [[ "$(cat "$STATE_ROOT/current" 2>/dev/null)" == "$release_id" ]] \
     || die "release $release_id is not this host's latest transaction"
+  [[ "$(recorded target)" == "$target_sha" ]] || die "release $release_id was prepared for another commit"
+  [[ "$(recorded release.dir)" == "$release_dir" && "$release_dir" =~ ^${RELEASE_PREFIX}[0-9a-f]{7}$ ]] \
+    || die 'bad release directory record'
+}
+# A new prepare may start only once the previous transaction finished:
+# rolled back, activated (primary), or prepared (passive standby).
+require_previous_finished() {
+  local previous
+  previous=$(cat "$STATE_ROOT/current" 2>/dev/null || true)
+  [[ -n "$previous" ]] || return 0
+  [[ "$previous" =~ ^[0-9]{1,20}-[0-9]{1,6}$ ]] || die "bad $STATE_ROOT/current"
+  [[ -d "$STATE_ROOT/$previous" ]] || return 0
+  if mutated "$STATE_ROOT/$previous" && [[ ! -f "$STATE_ROOT/$previous/rollback.done" \
+       && ! -f "$STATE_ROOT/$previous/activated" \
+       && ! ( "$role" == standby && -f "$STATE_ROOT/$previous/prepared" ) ]]; then
+    die "previous release $previous is unfinished; roll it back first"
+  fi
 }
 
 sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -157,6 +240,17 @@ verify_artifact() {
   [[ "$(sha256_of "$file")" == "$artifact_sha256" ]] || die 'artifact SHA-256 differs from the expected value'
 }
 
+# The database name from .env's DATABASE_URL, without executing .env or
+# putting the password on a command line.
+database_name() {
+  local url name
+  url=$(grep -m1 '^DATABASE_URL=' "$CHECKOUT/.env" | cut -d= -f2-) || die 'DATABASE_URL missing from .env'
+  url=${url%\"}; url=${url#\"}; url=${url%\'}; url=${url#\'}
+  name=$(printf '%s\n' "$url" | sed -nE 's#^postgres(ql)?://[^/]*/([^?/]*)(\?.*)?$#\2#p')
+  [[ "$name" =~ ^[A-Za-z0-9_]+$ ]] || die 'refusing unexpected database name'
+  printf '%s\n' "$name"
+}
+
 # Restores use a sibling file + rename: never truncate a file in use.
 restore_file() {
   cp -a "$1" "$2.rollback-$release_id"
@@ -168,8 +262,9 @@ replace_file() {
   touch "$state/$4.changed"
   mv -f "$2.candidate-$release_id" "$2"
 }
+remove_candidate() { local rc=$?; rm -f -- "$state/candidate"; exit "$rc"; }
 remove_staged() {
-  runuser -u "$DEPLOY_USER" -- rm -f -- "$staged" || true
+  runuser -u "$DEPLOY_USER" -- rm -f -- "$staged" 9>&- || true
 }
 cleanup_temporary() {
   rm -f "$UNIT.candidate-$release_id" "$UNIT.rollback-$release_id" \
@@ -187,7 +282,7 @@ if [[ "$action" == status ]]; then
   printf 'unit=%s active=%s enabled=%s\n' "$UNIT_NAME" \
     "$(systemctl is-active "$UNIT_NAME" || true)" "$(systemctl is-enabled "$UNIT_NAME" || true)"
   printf 'exec=%s\n' "$(effective_exec)"
-  printf 'checkout=%s\n' "$(git -C "$CHECKOUT" rev-parse HEAD)"
+  printf 'checkout=%s\n' "$(g -C "$CHECKOUT" rev-parse HEAD)"
   if [[ "$ROLE" == primary ]]; then
     journalctl -u "$UNIT_NAME" -n 3 --no-pager || true
     sudo -u postgres psql -c 'SELECT client_addr, state, sent_lsn, replay_lsn FROM pg_stat_replication;' || true
@@ -203,6 +298,7 @@ flock -x -w 120 9
 
 case "$action" in
   check)
+    check_checkout_tree
     check_role
     check_layout
     if [[ "$role" == primary ]]; then
@@ -210,33 +306,50 @@ case "$action" in
     fi
     ;;
   prepare)
+    check_checkout_tree
     check_role
     check_layout
     previous_dir=$(current_release_dir)
+    require_free_space
+    require_previous_finished
     cd "$CHECKOUT"
-    git diff --quiet || die 'checkout has local changes'
-    git diff --cached --quiet || die 'checkout has staged changes'
-    git fetch --quiet --no-tags "$REPO_URL" refs/heads/main
-    [[ "$(git rev-parse FETCH_HEAD)" == "$target_sha" ]] || die 'target sha is not the current main commit'
+    g diff --quiet || die 'checkout has local changes'
+    g diff --cached --quiet || die 'checkout has staged changes'
+    g fetch --quiet --no-tags "$REPO_URL" refs/heads/main
+    [[ "$(g rev-parse FETCH_HEAD)" == "$target_sha" ]] || die 'target sha is not the current main commit'
     [[ -f "$UNIT" ]] || die "missing $UNIT"
-    mkdir -p "$STATE_ROOT"
+    if [[ ! -d "$STATE_ROOT" ]]; then mkdir -m 0700 "$STATE_ROOT"; fi
+    require_root_owned "$STATE_ROOT"
+    # A release id is used once: this atomic mkdir fails for any earlier one.
+    mkdir "$state" || die "release $release_id was already used on this host"
+    touch "$state/helper-transaction"
+    printf '%s\n' "$target_sha" > "$state/target"
+    printf '%s\n' "$artifact_sha256" > "$state/artifact.sha256"
+    printf '%s\n' "$release_dir" > "$state/release.dir"
+    printf '%s\n' "$previous_dir" > "$state/release.previous"
+    previous=$(cat "$STATE_ROOT/current" 2>/dev/null || true)
+    if [[ "$previous" =~ ^[0-9]{1,20}-[0-9]{1,6}$ && "$previous" != "$release_id" && -d "$STATE_ROOT/$previous" ]]; then
+      touch "$STATE_ROOT/$previous/closed"
+    fi
     printf '%s\n' "$release_id" > "$STATE_ROOT/current.new"
     mv -f "$STATE_ROOT/current.new" "$STATE_ROOT/current"
-    # Never reuse backups or mutation markers from another attempt.
-    mkdir "$state"
-    touch "$state/helper-transaction"
-    # Read the staged artifact with the deploy user's own permissions, then
-    # verify only the root-owned copy.
-    runuser -u "$DEPLOY_USER" -- cat -- "$staged" > "$state/candidate"
+    # Read the staged artifact with the deploy user's own permissions, bounded
+    # in size and time (a FIFO or /dev/zero link cannot hold the lock or fill
+    # the disk), then verify only the root-owned copy.
+    trap remove_candidate EXIT
+    timeout -k 5 120 runuser -u "$DEPLOY_USER" -- head -c $((MAX_ARTIFACT_BYTES + 1)) -- "$staged" \
+      > "$state/candidate" 9>&- || die 'cannot read the staged artifact'
     verify_artifact "$state/candidate"
-    git rev-parse HEAD > "$state/source.previous"
+    g rev-parse HEAD > "$state/source.previous"
     grep -Eq '^[0-9a-f]{40}$' "$state/source.previous"
-    printf '%s\n' "$previous_dir" > "$state/release.previous"
     cp -a "$UNIT" "$state/unit.previous"
     cp -a "$DROPIN" "$state/dropin.previous"
     # All backups are complete before the first source/file mutation.
     touch "$state/source.changed"
-    git reset --quiet --hard "$target_sha"
+    g reset --quiet --hard "$target_sha"
+    if [[ -d "$release_dir" && ! -L "$release_dir" && -z "$(ls -A "$release_dir")" ]]; then
+      rmdir "$release_dir"   # an empty directory holds no build: treat as absent
+    fi
     if [[ -e "$release_dir" || -L "$release_dir" ]]; then
       # Release directories are immutable; reuse only an identical build.
       [[ -d "$release_dir" && ! -L "$release_dir" ]] || die "$release_dir is not a directory"
@@ -249,7 +362,6 @@ case "$action" in
       mv -f "$release_dir/cipherscan-indexer.candidate-$release_id" "$release_dir/cipherscan-indexer"
       [[ "$(sha256_of "$release_dir/cipherscan-indexer")" == "$artifact_sha256" ]] || die 'installed build differs'
     fi
-    printf '%s\n' "$release_dir" > "$state/release.dir"
     if [[ "$role" == standby ]]; then
       # The passive unit is disabled and inactive: point it at the release now.
       replace_file deploy/cipherscan-rust.service "$UNIT" 0644 unit
@@ -265,33 +377,29 @@ case "$action" in
   migrate)
     [[ "$role" == primary ]] || die 'migrations run only on the primary'
     [[ -f "$state/prepared" ]] || die 'release is not prepared'
-    require_current_transaction
+    require_transaction
+    check_checkout_tree
     check_role
     require_target_checkout
-    db_name=$(
-      set -a
-      # shellcheck source=/dev/null
-      . ./.env
-      set +a
-      psql "${DATABASE_URL:?DATABASE_URL missing from .env}" -qtAX -v ON_ERROR_STOP=1 -c 'SELECT current_database();'
-    )
-    [[ "$db_name" =~ ^[A-Za-z0-9_]+$ ]] || die 'refusing unexpected database name'
+    db_name=$(database_name)
     # Application credentials intentionally do not own schema objects. Apply
     # backward-compatible schema expansion before activating code that may
     # depend on it; destructive contract migrations belong in a later release.
-    env -i PATH="$PATH" DATABASE_URL="dbname=$db_name" MIGRATIONS_AS_POSTGRES=true \
-      bash deploy/apply-migrations.sh
+    env -i PATH="$PATH" HOME=/root LC_ALL=C GIT_CONFIG_NOSYSTEM=1 \
+      DATABASE_URL="dbname=$db_name" MIGRATIONS_AS_POSTGRES=true \
+      bash deploy/apply-migrations.sh 9>&-
     touch "$state/migrated"
     ;;
   activate)
     [[ "$role" == primary ]] || die 'only the primary is activated'
     [[ -f "$state/prepared" ]] || die 'release is not prepared'
-    require_current_transaction
+    require_transaction
+    check_checkout_tree
     check_role
     require_target_checkout
-    release_dir=$(cat "$state/release.dir")
-    [[ "$release_dir" =~ ^${RELEASE_PREFIX}[0-9a-f]{7}$ ]] || die 'bad release directory record'
-    [[ -f "$release_dir/cipherscan-indexer" && -x "$release_dir/cipherscan-indexer" ]] || die 'release build missing'
+    [[ -f "$release_dir/cipherscan-indexer" && ! -L "$release_dir/cipherscan-indexer" ]] || die 'release build missing'
+    [[ "$(sha256_of "$release_dir/cipherscan-indexer")" == "$(recorded artifact.sha256)" ]] \
+      || die 'release build differs from the prepared artifact'
     replace_file deploy/cipherscan-rust.service "$UNIT" 0644 unit
     render_dropin "$release_dir" > "$state/dropin.candidate"
     replace_file "$state/dropin.candidate" "$DROPIN" 0644 dropin
@@ -302,21 +410,20 @@ case "$action" in
     systemctl restart "$UNIT_NAME"
     sleep 5
     systemctl is-active --quiet "$UNIT_NAME" || die 'indexer is not active after restart'
-    (
-      set -a
-      # shellcheck source=/dev/null
-      . ./.env
-      set +a
-      "$release_dir/cipherscan-indexer" health --json
-    ) > "$state/health.json"
+    # The unit's own EnvironmentFile parsing, not a shell; stderr stays on the host.
+    systemd-run --quiet --wait --pipe --collect -p EnvironmentFile="$CHECKOUT/.env" \
+      -p WorkingDirectory="$CHECKOUT" "$release_dir/cipherscan-indexer" health --json \
+      > "$state/health.json" 2> "$state/health.stderr" 9>&- || die "health check failed (see $state/health.stderr)"
+    touch "$state/activated"
     rm -f "$state/dropin.candidate"
     ;;
   rollback)
     if [[ -d "$state" && ! -f "$state/rollback.done" ]]; then
-      require_current_transaction
+      [[ -f "$state/helper-transaction" ]] || die "release $release_id was not prepared by this helper"
       # Untouched hosts never consume any persistent .previous files.
-      if [[ -f "$state/source.changed" || -f "$state/unit.changed" \
-            || -f "$state/dropin.changed" || -f "$state/release.created" ]]; then
+      if mutated "$state"; then
+        require_transaction
+        check_checkout_tree
         check_role
         reload=0
         if [[ -f "$state/unit.changed" ]]; then
@@ -330,8 +437,8 @@ case "$action" in
         fi
         if [[ -f "$state/source.changed" ]]; then
           previous=$(cat "$state/source.previous")
-          [[ "$previous" =~ ^[0-9a-f]{40}$ ]] || die 'bad source backup'
-          git -C "$CHECKOUT" reset --quiet --hard "$previous"
+          [[ "$previous" =~ ^[0-9a-f]{40}$ ]] || die 'bad checkout backup'
+          g -C "$CHECKOUT" reset --quiet --hard "$previous"
         fi
         if [[ -f "$state/restart.attempted" ]]; then
           [[ "$role" == primary ]] || die 'standby restart recorded'
@@ -339,15 +446,14 @@ case "$action" in
           systemctl is-active --quiet "$UNIT_NAME" || die 'indexer is not active after rollback'
         fi
         if [[ -f "$state/release.created" ]]; then
-          # Remove only the directory this release created, once nothing runs it.
+          # Remove only the recorded directory this release created, once nothing runs it.
           [[ "$(effective_exec)" != "$(exec_line "$release_dir")" ]] || die 'unit still runs the new release'
           rm -f "$release_dir/cipherscan-indexer" "$release_dir/cipherscan-indexer.candidate-$release_id"
           if [[ -d "$release_dir" ]]; then rmdir "$release_dir"; fi
         fi
       fi
-      touch "$state/rollback.done"
+      touch "$state/rollback.done" "$state/closed"
     fi
     cleanup_temporary
     ;;
-  *) usage ;;
 esac

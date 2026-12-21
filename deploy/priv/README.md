@@ -22,9 +22,33 @@ and, for `prepare`, the artifact's SHA-256. The unit, every path and the
 repository URL are fixed. The unit runs the release named in
 `cipherscan-rust.service.d/zz-zecblock-release.conf`; each release directory is
 written once and never rewritten, so a rollback only has to repoint the drop-in.
-`migrate`, `activate` and `rollback` act only on the latest transaction `prepare`
-started on that host (`.deploy-releases/current`), so the key cannot replay an
-older release's backups or the state directories of the earlier root workflow.
+A release id is used once: `prepare` creates `.deploy-releases/<id>/`
+atomically and records the target commit, the artifact SHA-256 and the release
+directory there before it changes anything. `migrate`, `activate` and
+`rollback` act only on the host's latest transaction (`.deploy-releases/current`),
+only for its recorded target, and never on a closed one: the next `prepare`
+closes its predecessor and a rollback closes its own. A new `prepare` is refused
+while the previous transaction is unfinished (changed but neither rolled back,
+activated on the primary, nor prepared on the standby). The key therefore cannot
+replay an older release's backups or binary, nor the state directories of the
+earlier root workflow, and a rollback only ever deletes the release directory
+its own `prepare` created.
+
+The helper also:
+- re-executes itself under `env -i` (fixed `PATH`, `HOME=/root`, `LC_ALL=C`),
+  runs with `bash -p`, and runs git with `GIT_CONFIG_GLOBAL=/dev/null`,
+  `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`;
+- requires the checkout, `.git`, `deploy/`, `schema/` and `.deploy-releases/` to be
+  root-owned and not group/other-writable, and `.env` to be root 0600;
+- never executes `.env`: the database name is parsed from `DATABASE_URL`
+  (no password on a command line), and the post-restart health check runs
+  through `systemd-run -p EnvironmentFile=` with its stderr kept in the state
+  directory;
+- reads the staged artifact through `timeout 120` and `head -c` (cap + 1 byte),
+  so a FIFO or a link to `/dev/zero` can neither hold the lock nor fill the disk,
+  and refuses to prepare with less than 2 GiB free;
+- logs every invocation with `logger -t zecblock-indexer-deploy-priv`
+  (sudo user, action, release, target, role, artifact SHA-256, refusals).
 
 What the deploy key can still do: it supplies the binary, and the indexer runs
 as root, so a stolen key can still get code running as root by staging a
@@ -50,20 +74,41 @@ ssh zcash-standby 'bash /root/indexer-priv-install/install.sh standby --dry-run'
 ssh zcash-standby 'bash /root/indexer-priv-install/install.sh standby'
 ```
 
-`install.sh` prints the helper's SHA-256 (compare it with the local one), keeps
-the running indexer as it is (the new drop-in has the same `ExecStart`, checked
-after `daemon-reload`; nothing is restarted) and ends by running `check` as
-`zecblock-deploy` through sudo.
+`install.sh` takes exactly `<primary|standby>` and optionally `--dry-run`
+(anything else is a usage error). It runs every check before its first change:
+deploy user and home, database role and (standby) unit disabled and inactive,
+checkout ownership and modes, `/etc/zecblock` ownership, the sudoers line
+(`visudo -cf`), the running `ExecStart`, and the content of every drop-in that
+sets `ExecStart=`: such a drop-in may hold only comments, blank lines,
+`[Service]`, `ExecStart=` and the one `ExecStart` the unit runs now, otherwise
+the script refuses. `--dry-run` stops after the checks. Then it installs the
+helper, the config (creating `/etc/zecblock` 0700 only if absent; an existing
+directory is never re-moded) and the staging directory; writes the managed
+drop-in, reloads and verifies that `systemctl show` (without runtime counters
+and timestamps) is unchanged; moves the old release drop-ins to
+`/root/cipherscan-rust/.deploy-releases/pre-priv-install-<UTC>/`, reloads and
+verifies again (on any difference it puts everything back); installs the
+sudoers file last; and runs `check` as `zecblock-deploy` through sudo. Nothing
+is restarted. It prints the helper's SHA-256; compare it with the local one.
 
-Undo on a host:
+Undo on a host. **Valid only before the first release through the helper**:
+after one, the moved drop-in names an older build than the one running, and the
+checkout has moved on. After a helper release, undo means removing the sudo
+grant (first line) and leaving the managed drop-in in place.
 
 ```bash
-rm -f /etc/sudoers.d/zecblock-indexer-deploy /usr/local/sbin/zecblock-indexer-deploy-priv /etc/zecblock/indexer-deploy.env
+rm -f /etc/sudoers.d/zecblock-indexer-deploy
+rm -f /usr/local/sbin/zecblock-indexer-deploy-priv /etc/zecblock/indexer-deploy.env
 # Put the moved drop-in back, then drop the managed one:
 mv /root/cipherscan-rust/.deploy-releases/pre-priv-install-*/*.conf /etc/systemd/system/cipherscan-rust.service.d/
 rm -f /etc/systemd/system/cipherscan-rust.service.d/zz-zecblock-release.conf
 systemctl daemon-reload
+systemctl show -p ExecStart -p DropInPaths cipherscan-rust.service   # must name the same build as before
 ```
+
+`deploy/check-indexer-health.sh` (the optional health timer) now defaults
+`INDEXER_BIN` to the binary the unit's `ExecStart` runs, so it follows releases;
+`target/release/cipherscan-indexer` is only the fallback.
 
 ## Manual use
 
