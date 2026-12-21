@@ -2386,6 +2386,8 @@ CREATE INDEX idx_transaction_outputs_bonsai_unspent ON public.transaction_output
 
 CREATE INDEX idx_tx_outputs_address ON public.transaction_outputs USING btree (address) WHERE (address IS NOT NULL);
 
+CREATE INDEX idx_tx_outputs_unspent_by_address ON public.transaction_outputs USING btree (address, txid, vout_index) INCLUDE (value) WHERE ((spent = false) AND (address IS NOT NULL));
+
 
 --
 -- Name: mv_crosschain_latency_idx; Type: INDEX; Schema: public; Owner: zcash_user
