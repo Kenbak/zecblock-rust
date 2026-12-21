@@ -348,9 +348,33 @@ impl ZebraRpc {
         self.call("getchaintips", vec![]).await
     }
 
+    /// Transaction ids in the node's verified mempool (`getrawmempool`,
+    /// non-verbose: the recorder needs only ids, not node insertion times).
+    /// Accepts the verbose object form as well.
+    pub async fn get_raw_mempool_txids(&self) -> Result<Vec<String>, String> {
+        let value: serde_json::Value = self
+            .call("getrawmempool", vec![serde_json::json!(false)])
+            .await?;
+        raw_mempool_txids(value)
+    }
+
     /// Get blockchain info (includes valuePools with authoritative pool balances)
     pub async fn get_blockchain_info(&self) -> Result<serde_json::Value, String> {
         self.call("getblockchaininfo", vec![]).await
+    }
+}
+
+fn raw_mempool_txids(value: serde_json::Value) -> Result<Vec<String>, String> {
+    match value {
+        serde_json::Value::Array(entries) => entries
+            .into_iter()
+            .map(|entry| match entry {
+                serde_json::Value::String(txid) => Ok(txid),
+                _ => Err("getrawmempool returned a non-string txid".to_string()),
+            })
+            .collect(),
+        serde_json::Value::Object(map) => Ok(map.into_iter().map(|(txid, _)| txid).collect()),
+        _ => Err("getrawmempool returned an unexpected shape".to_string()),
     }
 }
 
@@ -385,6 +409,16 @@ fn fork_tip_hashes(tips: Vec<ChainTip>) -> Result<Vec<Vec<u8>>, String> {
 #[cfg(test)]
 mod fork_tip_tests {
     use super::*;
+
+    #[test]
+    fn raw_mempool_accepts_plain_and_verbose_forms() {
+        let plain = serde_json::json!(["aa", "bb"]);
+        assert_eq!(raw_mempool_txids(plain).unwrap(), vec!["aa", "bb"]);
+        let verbose = serde_json::json!({"cc": {"size": 1}});
+        assert_eq!(raw_mempool_txids(verbose).unwrap(), vec!["cc"]);
+        assert!(raw_mempool_txids(serde_json::json!([1])).is_err());
+        assert!(raw_mempool_txids(serde_json::json!("x")).is_err());
+    }
 
     #[test]
     fn seeds_valid_forks_without_stale_active_or_invalid_tips() {

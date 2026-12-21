@@ -102,6 +102,14 @@ enum Commands {
         observer: String,
     },
 
+    /// Record mempool arrival receipts and sessions (migration 063) as a
+    /// separate long-lived process beside `orphan-collect`. ZecBlock-operated
+    /// observers only; `--observer` must equal this host's collector name.
+    MempoolRecord {
+        #[arg(long)]
+        observer: String,
+    },
+
     /// Parse retained observer-only orphan blocks into the observer_orphan_* archive.
     /// Idempotent; never writes canonical, accounting or node-reorg tables.
     ArchiveObserverOrphans {
@@ -522,6 +530,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &observer,
             )
             .await?;
+        }
+        Commands::MempoolRecord { observer } => {
+            db::mempool_recorder::validate_observer(&observer)?;
+            let url = config
+                .zebra_grpc_url
+                .as_deref()
+                .ok_or("ZEBRA_GRPC_URL required")?;
+            db::grpc_tls::GrpcTls::from_env().check(url)?;
+            db::mempool_recorder::run(url, config.network_name(), &config.database_url, &observer)
+                .await?;
         }
         Commands::ArchiveObserverOrphans {
             dry_run,
