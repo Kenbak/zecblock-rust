@@ -12,7 +12,7 @@ through sudo and nothing else.
 | `check` | both | Role check (PostgreSQL primary/standby; standby unit inactive and disabled) and unit layout check. |
 | `prepare` | both | Fetches main from GitHub into `/root/cipherscan-rust` and requires it to equal the target commit; copies the staged binary (read as `zecblock-deploy`), requires an x86-64 ELF with the given SHA-256; backs up; resets the checkout; installs the build into a new `/root/cipherscan-rust-main-<sha7>/`. On the standby also points the disabled unit at it. |
 | `migrate` | primary | Applies pending migrations as `postgres` from the root checkout at the target commit (`deploy/apply-migrations.sh`). |
-| `activate` | primary | Installs the unit file from the checkout and the managed drop-in for the new release, restarts `cipherscan-rust.service`, checks it is active and records `health --json`. |
+| `activate` | primary | Installs the unit file from the checkout and the managed drop-in for the new release, stops `cipherscan-rust.service`, waits up to 30 s for the writer lock (`/run/cipherscan-indexer.lock`) to be free, starts it, checks it is active and records `health --json`. |
 | `status` | both | Read-only summary; on the primary also the last 3 journal lines and `pg_stat_replication`. |
 | `rollback` | both | Restores this release's unit, drop-in and checkout, restarts only if this release restarted, removes a release directory it created. |
 
