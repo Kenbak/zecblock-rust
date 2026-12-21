@@ -130,6 +130,69 @@ class FingerprintTests(unittest.TestCase):
             self.assertEqual(run('{"healthy":true}', 0).returncode, 0)
             self.assertEqual(len(messages.read_text().splitlines()), 3)
 
+    def test_default_binary_is_the_one_the_unit_runs(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            commands = root / "bin"
+            release = root / "cipherscan-rust-main-1234567"
+            commands.mkdir()
+            release.mkdir()
+            unit_exec = f"/usr/bin/flock -n /run/cipherscan-indexer.lock {release}/cipherscan-indexer live"
+            scripts = {
+                "systemctl": ('#!/bin/sh\nif [ "$1" = show ]; then printf \'{ path=/usr/bin/flock ; argv[]=%s ; '
+                              'ignore_errors=no ; start_time=[n/a] }\\n\' "$UNIT_EXEC"; else echo active; fi\n'),
+                "timeout": '#!/bin/sh\nshift 2\nexec "$@"\n',
+            }
+            for name, body in scripts.items():
+                path = commands / name
+                path.write_text(body)
+                path.chmod(0o755)
+            binary = release / "cipherscan-indexer"
+            binary.write_text('#!/bin/sh\necho "{\\"healthy\\":true}"\n')
+            binary.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "INDEXER_BIN"}
+            env.update({"PATH": str(commands) + os.pathsep + os.environ["PATH"], "UNIT_EXEC": unit_exec,
+                        "INDEXER_MONITOR_STATE_DIR": str(root / "state"), "INDEXER_TELEGRAM_ALERTS": "off",
+                        "INDEXER_METRICS_DIR": ""})
+            result = subprocess.run(["bash", str(DEPLOY / "check-indexer-health.sh")], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            binary.unlink()
+            result = subprocess.run(["bash", str(DEPLOY / "check-indexer-health.sh")], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(str(binary), result.stderr)
+
+    def test_passive_standby_is_skipped_but_stopped_primary_alerts(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            commands = root / "bin"
+            commands.mkdir()
+            for name, body in {
+                "systemctl": ('#!/bin/sh\ncase "$1" in is-active) echo inactive; exit 3 ;; '
+                              'is-enabled) echo "$ENABLED"; [ "$ENABLED" = enabled ] ;; *) exit 0 ;; esac\n'),
+                "curl": '#!/bin/sh\nprintf "message\\n" >> "$MESSAGES"\n',
+                "indexer": '#!/bin/sh\necho "{\\"healthy\\":true}"\n',
+            }.items():
+                path = commands / name
+                path.write_text(body)
+                path.chmod(0o755)
+            messages = root / "messages"
+            env = {**os.environ, "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                   "INDEXER_BIN": str(commands / "indexer"), "INDEXER_MONITOR_STATE_DIR": str(root / "state"),
+                   "TELEGRAM_BOT_TOKEN": "test", "TELEGRAM_CHAT_ID": "test", "MESSAGES": str(messages),
+                   "INDEXER_METRICS_DIR": "", "ENABLED": "disabled"}
+            result = subprocess.run(["bash", str(DEPLOY / "check-indexer-health.sh")], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("skipping", result.stdout)
+            self.assertFalse(messages.exists())
+            env["ENABLED"] = "enabled"
+            result = subprocess.run(["bash", str(DEPLOY / "check-indexer-health.sh")], env=env,
+                                    capture_output=True, text=True, timeout=20, check=False)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(len(messages.read_text().splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
