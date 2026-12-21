@@ -32,6 +32,11 @@ jobs:
     env:
       RELEASE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    outputs:
+      target_sha: ${{ steps.release.outputs.target_sha }}
+      ci_run_id: ${{ steps.release.outputs.ci_run_id }}
+      ci_run_attempt: ${{ steps.release.outputs.ci_run_attempt }}
+      sha256: ${{ steps.artifact.outputs.sha256 }}
     steps:
       - name: Checkout trusted release verifier
         uses: actions/checkout@v7
@@ -202,3 +207,89 @@ jobs:
             fi
           done
           exit "$rollback_failed"
+
+  # Every other unit that runs cipherscan-indexer gets the build that was just
+  # verified live, so collectors never lag the indexer. Runs only after the
+  # deploy job succeeded; a failure here leaves the live indexer alone. "Re-run
+  # failed jobs" retries it: hosts already on the build are not touched again.
+  collectors:
+    name: Update collectors
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      RELEASE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      ARTIFACT_SHA256: ${{ needs.deploy.outputs.sha256 }}
+      # One host per line, in rollout order. Lines of a secret are masked in logs.
+      COLLECTOR_HOSTS: ${{ secrets.COLLECTOR_HOSTS }}
+    steps:
+      - name: Check that collector hosts are configured
+        id: hosts
+        run: |
+          if [ -z "$COLLECTOR_HOSTS" ]; then
+            echo "::warning::COLLECTOR_HOSTS is not set; collectors keep their current build"
+            exit 0
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download the binary that was deployed
+        if: steps.hosts.outputs.configured == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: cipherscan-indexer-linux-x86_64-${{ needs.deploy.outputs.target_sha }}-attempt-${{ needs.deploy.outputs.ci_run_attempt }}
+          path: artifact
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ needs.deploy.outputs.ci_run_id }}
+
+      - name: Set up SSH
+        if: steps.hosts.outputs.configured == 'true'
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.COLLECTOR_KNOWN_HOSTS }}
+        run: |
+          echo "$ARTIFACT_SHA256  artifact/cipherscan-indexer" | sha256sum -c -
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          n=0
+          while read -r host; do
+            [ -n "$host" ] || continue
+            [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || { echo "::error::Malformed line in COLLECTOR_HOSTS"; exit 1; }
+            n=$((n + 1))
+            ssh-keygen -F "$host" -f ~/.ssh/known_hosts >/dev/null || {
+              echo "::error::Collector host $n is missing from COLLECTOR_KNOWN_HOSTS"; exit 1;
+            }
+            printf '%s\n' "Host collector-$n" "  HostName $host" "  User zecblock-deploy" \
+              "  IdentityFile ~/.ssh/deploy_key" "  StrictHostKeyChecking yes" \
+              "  UserKnownHostsFile ~/.ssh/known_hosts" "  LogLevel ERROR" >> ~/.ssh/config
+            echo "collector-$n" >> /tmp/collectors
+          done <<< "$COLLECTOR_HOSTS"
+
+      - name: Stage and dry-run on every host
+        if: steps.hosts.outputs.configured == 'true'
+        run: |
+          for host in $(cat /tmp/collectors); do
+            echo "=== $host ==="
+            ssh "$host" "umask 077 && mkdir -p \"\$HOME/indexer-staging\" && cat > \"\$HOME/indexer-staging/cipherscan-indexer-$RELEASE_ID\"" \
+              < artifact/cipherscan-indexer
+            ssh -n "$host" sudo -n /usr/local/sbin/zecblock-collectors-deploy-priv check "$RELEASE_ID" "$ARTIFACT_SHA256"
+          done
+
+      - name: Update one host at a time, stopping at the first failure
+        if: steps.hosts.outputs.configured == 'true'
+        run: |
+          for host in $(cat /tmp/collectors); do
+            echo "=== $host ==="
+            ssh -n "$host" sudo -n /usr/local/sbin/zecblock-collectors-deploy-priv install "$RELEASE_ID" "$ARTIFACT_SHA256" || {
+              echo "::error::$host failed; later hosts were not changed. The live indexer is unaffected."; exit 1;
+            }
+          done
+
+      - name: Remove staged copies
+        if: always() && steps.hosts.outputs.configured == 'true'
+        run: |
+          [ -f /tmp/collectors ] || exit 0
+          for host in $(cat /tmp/collectors); do
+            ssh -n "$host" sudo -n /usr/local/sbin/zecblock-collectors-deploy-priv clean "$RELEASE_ID" || true
+          done

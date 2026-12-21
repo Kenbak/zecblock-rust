@@ -395,7 +395,7 @@ class WorkflowBoundaryTests(unittest.TestCase):
         # Hosts are reached only as the restricted deploy user, and every host
         # action is a fixed helper invocation, never a script sent over SSH.
         self.assertNotIn("User root", text)
-        self.assertEqual(text.count("User zecblock-deploy"), 2)
+        self.assertEqual(text.count("User zecblock-deploy"), 3)
         self.assertNotIn("bash -s", text)
         self.assertNotIn("scp ", text)
         self.assertIn("sudo -n /usr/local/sbin/zecblock-indexer-deploy-priv", text)

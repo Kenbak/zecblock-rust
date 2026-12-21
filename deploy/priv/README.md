@@ -113,6 +113,37 @@ systemctl show -p ExecStart -p DropInPaths cipherscan-rust.service   # must name
 it exits 0 without alerting while `cipherscan-rust.service` is inactive and
 disabled; an inactive unit that is still enabled (a stopped primary) still alerts.
 
+## Collectors follow the release
+
+Collectors (`cipherscan-*` units under `/opt/cipherscan-*`) must run the live
+indexer's build. After the `deploy` job succeeds, the workflow's `collectors` job
+puts the same CI binary on every host in `COLLECTOR_HOSTS`: a dry run on all of
+them first, then one host at a time, stopping at the first failure. It cannot
+roll back or restart the live indexer. If it fails, fix the host and use "Re-run
+failed jobs"; hosts that already run the build are left alone.
+
+The root side is `/usr/local/sbin/zecblock-collectors-deploy-priv`, which runs a
+root-owned copy of `deploy/deploy-indexer-artifact.py`. Each replaced binary is
+kept beside the new one as `cipherscan-indexer.before-<old sha256[:12]>`.
+
+Install once per host, and again when either file changes:
+
+```bash
+ssh "$h" 'install -d -m 0700 /root/collectors-priv-install'
+scp deploy/priv/zecblock-collectors-deploy-priv deploy/priv/install-collectors.sh \
+  deploy/deploy-indexer-artifact.py "$h:/root/collectors-priv-install/"
+ssh "$h" 'bash /root/collectors-priv-install/install-collectors.sh --dry-run'
+ssh "$h" 'bash /root/collectors-priv-install/install-collectors.sh'
+```
+
+A host without the `zecblock-deploy` user also needs `--deploy-key <file>` with
+the public half of the workflow's key. Then set two repository secrets:
+`COLLECTOR_HOSTS` (one address per line, primary first) and
+`COLLECTOR_KNOWN_HOSTS` (their verified host keys). Until `COLLECTOR_HOSTS`
+exists the job only prints a warning.
+
+Undo on a host: `rm -f /etc/sudoers.d/zecblock-collectors-deploy /usr/local/sbin/zecblock-collectors-deploy-priv`.
+
 ## Stuck transaction
 
 `prepare` refuses to start while the host's previous transaction changed
