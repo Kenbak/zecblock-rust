@@ -29,6 +29,11 @@ exports aggregate gauges/counters. No addresses, peers or packet contents.
     (device, inode, size, mtime) in /var/lib/zecblock-host-textfile.
   - Orphan-collector journals: count of <hash>.undecoded blocks the collector
     saved because its build could not decode them, per journal directory.
+  - Wallet server (hosts where one of WALLET_UNITS is enabled): fetches the ten
+    blocks ending two below its tip over gRPC on loopback, then runs the same
+    range through the API's inbox scan. The reported tip alone is not enough:
+    lightwalletd takes it from the node, so it looks current while every block
+    request fails (2026-12-17 to 22). Only heights are requested or exported.
 
 Usage: zecblock-host-textfile.py [--dir /var/lib/prometheus/node-exporter]
 """
@@ -40,6 +45,7 @@ import os
 import re
 import shlex
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -669,6 +675,131 @@ def collect_undecoded(m, *, local=LOCAL_JOURNAL, remote_root=REMOTE_JOURNALS):
     m.add('zecblock_capture_undecoded_scan_errors', errors, 'Collector journal directories that could not be listed.')
 
 
+WALLET_UNITS = ('lightwalletd.service', 'ztreamer.service')
+WALLET_GRPC = 'http://127.0.0.1:9067/cash.z.wallet.sdk.rpc.CompactTxStreamer/'
+WALLET_SCAN = 'http://127.0.0.1:3001/api/lightwalletd/scan'
+WALLET_BLOCKS = 10
+WALLET_TIP_MARGIN = 2  # the newest blocks may still be on their way into the cache
+
+
+def curl(args, body):
+    """(headers and trailers, body) of a loopback POST, or None when curl fails."""
+    res = subprocess.run(
+        ['curl', '-sS', '--noproxy', '*', '--max-time', '5', '--max-filesize', '33554432', '--data-binary', '@-',
+         '-D', '/dev/stderr', '-o', '-', *args],
+        input=body, capture_output=True, timeout=8, check=False)
+    if res.returncode != 0:
+        return None
+    return res.stderr.decode('latin-1'), res.stdout
+
+
+def varint(n):
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def read_varint(data, pos):
+    value = shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError('varint too long')
+
+
+def message_height(data, field):
+    """The varint `field` of a protobuf message (0 when absent)."""
+    pos = 0
+    while pos < len(data):
+        key, pos = read_varint(data, pos)
+        wire = key & 7
+        if wire == 0:
+            value, pos = read_varint(data, pos)
+            if key >> 3 == field:
+                return value
+        elif wire == 2:
+            size, pos = read_varint(data, pos)
+            pos += size
+        elif wire in (1, 5):
+            pos += 8 if wire == 1 else 4
+        else:
+            raise ValueError('unexpected wire type')
+    return 0
+
+
+def grpc_call(method, message, http=curl):
+    """Response messages of a plaintext gRPC call. Raises ValueError unless grpc-status is 0."""
+    reply = http(['--http2-prior-knowledge', '-H', 'content-type: application/grpc', '-H', 'te: trailers',
+                  WALLET_GRPC + method], b'\0' + struct.pack('>I', len(message)) + message)
+    if reply is None or not re.search(r'(?mi)^grpc-status: *0\s*$', reply[0]):
+        raise ValueError('gRPC call failed')
+    out, data, pos = [], reply[1], 0
+    while pos < len(data):
+        if len(data) < pos + 5:
+            raise ValueError('truncated frame')
+        compressed, size = struct.unpack('>BI', data[pos:pos + 5])
+        pos += 5
+        if compressed or len(data) < pos + size:
+            raise ValueError('unexpected frame')
+        out.append(data[pos:pos + size])
+        pos += size
+    return out
+
+
+def wallet_expected(runner):
+    for unit in WALLET_UNITS:
+        res = runner(['systemctl', 'is-enabled', unit])
+        if res.stdout.strip() == 'enabled':
+            return True
+    return False
+
+
+def collect_wallet_server(m, *, runner=run, http=curl, network='mainnet'):
+    try:
+        if not wallet_expected(runner):
+            return
+    except (OSError, subprocess.SubprocessError):
+        return  # WalletServerCheckMissing covers a host that should have reported
+    tip = None
+    blocks_ok = scan_ok = False
+    errors = (OSError, subprocess.SubprocessError, ValueError, IndexError)
+    try:
+        tip = message_height(grpc_call('GetLatestBlock', b'', http)[0], 1) or None
+    except errors:
+        pass
+    if tip and tip > WALLET_BLOCKS + WALLET_TIP_MARGIN:
+        end = tip - WALLET_TIP_MARGIN
+        want = list(range(end - WALLET_BLOCKS + 1, end + 1))
+        ids = [b'\x08' + varint(h) for h in (want[0], end)]
+        try:
+            blocks = grpc_call('GetBlockRange', b''.join(
+                bytes([(i + 1) << 3 | 2]) + varint(len(b)) + b for i, b in enumerate(ids)), http)
+            blocks_ok = [message_height(b, 2) for b in blocks] == want
+        except errors:
+            pass
+        try:
+            reply = http(['-H', 'content-type: application/json', '--fail', WALLET_SCAN],
+                         json.dumps({'startHeight': want[0], 'endHeight': end}).encode())
+            scan = json.loads(reply[1]) if reply else {}
+            scan_ok = [int(b['height']) for b in scan.get('blocks', [])] == want
+        except (*errors, KeyError, TypeError, AttributeError):
+            pass
+    labels = {'network': network}
+    m.add('zecblock_wallet_server_up', tip is not None, 'The wallet server answered GetLatestBlock on loopback.', labels=labels)
+    m.add('zecblock_wallet_server_tip_height', tip, 'Height the wallet server reports as its tip.', labels=labels)
+    m.add('zecblock_wallet_server_recent_blocks_ok', blocks_ok,
+          'The wallet server returned every one of ten recent compact blocks.', labels=labels)
+    m.add('zecblock_inbox_scan_ok', scan_ok, 'The API inbox scan returned the same ten recent blocks.', labels=labels)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--dir', default=DEFAULT_DIR)
@@ -681,6 +812,7 @@ def main(argv=None):
     collect(m)
     collect_indexer_artifacts(m, cache_path=args.artifact_cache)
     collect_undecoded(m)
+    collect_wallet_server(m)
     if not args.stdout:
         relay_api_metrics(m, args.api_metrics, args.dir)
     m.add('zecblock_host_textfile_duration_seconds', round(time.time() - started, 6), 'Collector run time.')
