@@ -35,7 +35,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Crypto
 sha2 = "0.10"
-ripemd = "0.1"
+ripemd = "0.2"
 bs58 = "0.5"
 base64 = "0.23"
 
