@@ -625,7 +625,7 @@ groups:
           title: "Wallet server is down"
           summary: "The wallet server on this machine has not answered for 5 minutes."
           impact: "Inbox scan on the site fails, and wallets that use our server cannot sync."
-          action: "Check it: systemctl status lightwalletd. It needs a restart after the Zcash node restarts."
+          action: "Switch to the spare server: wallet-server-switch lightwalletd (or ztreamer). Then check the failed one: systemctl status ztreamer lightwalletd."
       - alert: WalletServerBlocksFailing
         # The reported tip comes from the node, so it stays current while block
         # requests fail. Only this check sees that.
@@ -636,7 +636,7 @@ groups:
           title: "Wallet server cannot serve new blocks"
           summary: "The wallet server answers, but has failed to return the latest blocks for 5 minutes."
           impact: "Inbox scan on the site fails, and wallets that use our server stop seeing new payments."
-          action: "Read its log: /root/lightwalletd/server.log. After a network upgrade, the usual cause is a version that cannot read the new blocks: update it."
+          action: "Switch to the spare server: wallet-server-switch lightwalletd (or ztreamer). After a network upgrade, the usual cause is a version that cannot read the new blocks: update it."
       - alert: WalletServerBehind
         expr: >
           max by (host, network) (zecblock:zakura_tip_height)
@@ -647,7 +647,7 @@ groups:
           title: "Wallet server is behind"
           summary: "The wallet server is {{ $value }} blocks behind the Zcash node on the same machine."
           impact: "Wallets that use our server see new payments late."
-          action: "If it does not catch up by itself, restart it: systemctl restart lightwalletd."
+          action: "If it does not catch up by itself, switch to the spare server: wallet-server-switch lightwalletd (or ztreamer)."
       - alert: InboxScanFailing
         expr: zecblock_inbox_scan_ok == 0 and on (instance, network) zecblock_wallet_server_recent_blocks_ok == 1
         for: 5m
