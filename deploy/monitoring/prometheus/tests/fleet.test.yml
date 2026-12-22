@@ -896,3 +896,126 @@ tests:
               summary: "The cipherscan-orphan-collector collector has saved 3 blocks its build cannot parse, most likely because of a network upgrade."
               impact: "Receipts are being preserved on disk, but they are not recorded until a build that decodes the new block format runs."
               action: "Deploy a build that decodes the new format to all indexer units (deploy/deploy-indexer-artifact.py on each host), then restart the collectors to recover the saved blocks."
+
+  - name: wallet server that stops answering pages
+    interval: 1m
+    input_series:
+      - series: 'zecblock_wallet_server_up{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '1 1 0x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: WalletServerDown
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: WalletServerDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: node, instance: "10.77.0.1:9100", host: primary, network: mainnet}
+            exp_annotations:
+              title: "Wallet server is down"
+              summary: "The wallet server on this machine has not answered for 5 minutes."
+              impact: "Inbox scan on the site fails, and wallets that use our server cannot sync."
+              action: "Check it: systemctl status lightwalletd. It needs a restart after the Zcash node restarts."
+
+  - name: wallet server with a current tip that cannot serve blocks pages (December 2026)
+    interval: 1m
+    input_series:
+      - series: 'zecblock_wallet_server_up{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '1x20'
+      - series: 'zecblock_wallet_server_recent_blocks_ok{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '1 1 0x20'
+      - series: 'zecblock_inbox_scan_ok{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '1 1 0x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: WalletServerBlocksFailing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: WalletServerBlocksFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: node, instance: "10.77.0.1:9100", host: primary, network: mainnet}
+            exp_annotations:
+              title: "Wallet server cannot serve new blocks"
+              summary: "The wallet server answers, but has failed to return the latest blocks for 5 minutes."
+              impact: "Inbox scan on the site fails, and wallets that use our server stop seeing new payments."
+              action: "Read its log: /root/lightwalletd/server.log. After a network upgrade, the usual cause is a version that cannot read the new blocks: update it."
+      - eval_time: 20m
+        alertname: InboxScanFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: WalletServerDown
+        exp_alerts: []
+
+  - name: a failed check that recovers does not page
+    interval: 1m
+    input_series:
+      - series: 'zecblock_wallet_server_up{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '1x20'
+      - series: 'zecblock_wallet_server_recent_blocks_ok{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '1 0 0 1 0 0 0 1x14'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: WalletServerBlocksFailing
+        exp_alerts: []
+
+  - name: inbox scan failing on its own pages
+    interval: 1m
+    input_series:
+      - series: 'zecblock_wallet_server_recent_blocks_ok{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '1x20'
+      - series: 'zecblock_inbox_scan_ok{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: InboxScanFailing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: InboxScanFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: node, instance: "10.77.0.1:9100", host: primary, network: mainnet}
+            exp_annotations:
+              title: "Inbox scan is failing"
+              summary: "The wallet server works, but a scan of recent blocks through our API has failed for 5 minutes."
+              impact: "Visitors cannot scan for their payments on the site."
+              action: "Check the API log: journalctl -u zcash-api-mainnet -n 100."
+
+  - name: wallet server behind its node warns
+    interval: 1m
+    input_series:
+      - series: 'zcash_chain_verified_block_height{job="zakura",instance="10.77.0.1:9999",host="primary",network="mainnet"}'
+        values: '3703400x20'
+      - series: 'zecblock_wallet_server_tip_height{job="node",instance="10.77.0.1:9100",host="primary",network="mainnet"}'
+        values: '3703397x3 3703390x17'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: WalletServerBehind
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: WalletServerBehind
+        exp_alerts:
+          - exp_labels: {severity: warning, host: primary, network: mainnet}
+            exp_annotations:
+              title: "Wallet server is behind"
+              summary: "The wallet server is 10 blocks behind the Zcash node on the same machine."
+              impact: "Wallets that use our server see new payments late."
+              action: "If it does not catch up by itself, restart it: systemctl restart lightwalletd."
+
+  - name: main server without a wallet server check warns
+    interval: 1m
+    input_series:
+      - series: 'up{job="node",instance="10.77.0.1:9100",host="primary"}'
+        values: '1x30'
+      - series: 'up{job="node",instance="10.77.0.2:9100",host="do-nyc3"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: WalletServerCheckMissing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: WalletServerCheckMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node, instance: "10.77.0.1:9100", host: primary}
+            exp_annotations:
+              title: "Wallet server is not being checked"
+              summary: "The main server has not reported on its wallet server for 15 minutes."
+              impact: "If the wallet server fails, nobody is told."
+              action: "Check that lightwalletd (or ztreamer) is enabled, then run: python3 /opt/zecblock-monitor/bin/zecblock-host-textfile.py --stdout"

@@ -252,6 +252,12 @@ alert; the critical end-of-support and NEAR key alerts mute their warnings.
   name); only `NETWORK` and `ZEBRA_STATE_PATH` are read, and neither is exported.
   No metric gives the next upgrade's activation height, so there is no
   critical "drift near an upgrade" variant.
+- Wallet server (primary): every minute the host script fetches ten recent
+  blocks from it and runs an inbox scan of the same range through the API.
+  `WalletServerDown`, `WalletServerBlocksFailing` and `InboxScanFailing`
+  (critical, 5 m), `WalletServerBehind` (> 3 blocks, 5 m) and
+  `WalletServerCheckMissing` (15 m) (warning). Checked wherever
+  `lightwalletd.service` or `ztreamer.service` is enabled, on port 9067.
 - Census: `CensusGossipStale` (> 20 m per source), `CensusGossipTruncated`,
   `CensusSnapshotStale`/`Missing` (v3).
 - Monitor: `Watchdog`, `PrometheusRuleFailures`, `PrometheusConfigReloadFailed`,

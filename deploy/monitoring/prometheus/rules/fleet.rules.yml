@@ -615,6 +615,58 @@ groups:
           impact: "Monitoring cannot tell whether every indexer unit on this server runs the same build."
           action: "On the server, run: python3 /opt/zecblock-monitor/bin/zecblock-host-textfile.py --stdout and check the zecblock_indexer_artifact_* lines."
 
+  - name: zecblock-wallet-server
+    rules:
+      - alert: WalletServerDown
+        expr: zecblock_wallet_server_up == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          title: "Wallet server is down"
+          summary: "The wallet server on this machine has not answered for 5 minutes."
+          impact: "Inbox scan on the site fails, and wallets that use our server cannot sync."
+          action: "Check it: systemctl status lightwalletd. It needs a restart after the Zcash node restarts."
+      - alert: WalletServerBlocksFailing
+        # The reported tip comes from the node, so it stays current while block
+        # requests fail. Only this check sees that.
+        expr: zecblock_wallet_server_recent_blocks_ok == 0 and on (instance, network) zecblock_wallet_server_up == 1
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          title: "Wallet server cannot serve new blocks"
+          summary: "The wallet server answers, but has failed to return the latest blocks for 5 minutes."
+          impact: "Inbox scan on the site fails, and wallets that use our server stop seeing new payments."
+          action: "Read its log: /root/lightwalletd/server.log. After a network upgrade, the usual cause is a version that cannot read the new blocks: update it."
+      - alert: WalletServerBehind
+        expr: >
+          max by (host, network) (zecblock:zakura_tip_height)
+          - on (host, network) max by (host, network) (zecblock_wallet_server_tip_height) > 3
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          title: "Wallet server is behind"
+          summary: "The wallet server is {{ $value }} blocks behind the Zcash node on the same machine."
+          impact: "Wallets that use our server see new payments late."
+          action: "If it does not catch up by itself, restart it: systemctl restart lightwalletd."
+      - alert: InboxScanFailing
+        expr: zecblock_inbox_scan_ok == 0 and on (instance, network) zecblock_wallet_server_recent_blocks_ok == 1
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          title: "Inbox scan is failing"
+          summary: "The wallet server works, but a scan of recent blocks through our API has failed for 5 minutes."
+          impact: "Visitors cannot scan for their payments on the site."
+          action: "Check the API log: journalctl -u zcash-api-mainnet -n 100."
+      - alert: WalletServerCheckMissing
+        expr: up{job="node",host="primary"} == 1 unless on (instance) zecblock_wallet_server_up
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          title: "Wallet server is not being checked"
+          summary: "The main server has not reported on its wallet server for 15 minutes."
+          impact: "If the wallet server fails, nobody is told."
+          action: "Check that lightwalletd (or ztreamer) is enabled, then run: python3 /opt/zecblock-monitor/bin/zecblock-host-textfile.py --stdout"
+
   - name: zecblock-host-health-checks
     # Metrics written by the per-host health scripts (check-indexer-health.sh,
     # check-ops-health.sh) once they stop messaging Telegram directly.
