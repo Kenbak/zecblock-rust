@@ -1,0 +1,43 @@
+[Unit]
+Description=ZecBlock wallet server (Ztreamer, Mainnet)
+# The node writes a new RPC cookie each time it starts, and the credential below
+# is read at start. BindsTo stops this service with the node; WantedBy starts it
+# again with the node, including after a node crash.
+BindsTo=zakurad-mainnet.service
+After=network-online.target zakurad-mainnet.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=ztreamer
+Group=ztreamer
+StateDirectory=ztreamer
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/ztreamer
+LoadCredential=cookie:/root/.cache/zakura/.cookie
+Environment=GRPC_LISTEN=127.0.0.1:19067
+# Default logging (info) records no addresses, transaction ids or client IPs.
+# Do not raise it: see the wiki, db-architecture-action-plan item 1.
+ExecStart=/usr/local/bin/ztreamerd --remote-rpc http://127.0.0.1:8232 --remote-rpc-cookie ${CREDENTIALS_DIRECTORY}/cookie --index-dir /var/lib/ztreamer/index --grpc-listen ${GRPC_LISTEN} --metrics-listen 127.0.0.1:19999 --max-concurrent-blockrange 64 --pq-compact-support
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+LimitNOFILE=65536
+MemoryHigh=8G
+MemoryMax=12G
+CPUQuota=800%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target zakurad-mainnet.service
