@@ -39,6 +39,10 @@ enum LiveBlockResult {
     ParentMismatch {
         stored_parent: String,
     },
+    /// Another block is stored at this height. Nothing was written.
+    HeightConflict {
+        stored_hash: String,
+    },
 }
 
 /// What `replace_stale_block` changed at one height.
@@ -114,8 +118,12 @@ impl Indexer {
         let postgres = PostgresWriter::connect(&config.database_url)
             .await
             .map_err(|e| format!("PostgreSQL error: {}", e))?;
-        let block_spool =
-            BlockSpool::open(config.block_spool_path.clone(), config.max_reorg_depth)?;
+        // One more than the deepest rollback: a block is stored here before the
+        // database accepts it, which must not prune the oldest one needed.
+        let block_spool = BlockSpool::open(
+            config.block_spool_path.clone(),
+            config.max_reorg_depth.saturating_add(1),
+        )?;
 
         Ok(Self {
             config,
@@ -353,6 +361,25 @@ impl Indexer {
         );
 
         Ok(Some(fork_height.saturating_sub(1)))
+    }
+
+    /// Move the indexed position over the blocks stored from `height` up, so
+    /// the reorg check can archive and roll them back like any other branch.
+    /// Returns the new position, or `None` (nothing changed) when they are not
+    /// one unbroken chain within the reorg limit.
+    async fn include_stored_blocks(&self, height: u32) -> Result<Option<u32>, String> {
+        let end = self
+            .postgres
+            .stored_chain_end(height, self.config.max_reorg_depth)
+            .await
+            .map_err(|e| format!("DB read error above {height}: {e}"))?;
+        if let Some(end) = end {
+            self.postgres
+                .update_checkpoint("last_indexed_height", &end.to_string())
+                .await
+                .map_err(|e| format!("Checkpoint error: {e}"))?;
+        }
+        Ok(end)
     }
 
     /// Index one block from an offline source and all its transactions.
@@ -691,6 +718,17 @@ impl Indexer {
         let needs_ironwood_root =
             Self::apply_node_block_info(rpc, height, block_hash, &mut header).await?;
 
+        // Before the commit: a restart never revisits a committed block, and a
+        // file for a refused block is harmless because names include the hash.
+        if let Err(error) = self.block_spool.store(height, block_hash, raw_block).await {
+            tracing::warn!(
+                height,
+                %error,
+                spool = ?self.block_spool.directory(),
+                "recent-block spool write failed; indexing the block without it"
+            );
+        }
+
         let written = match self
             .postgres
             .insert_live_block(
@@ -708,16 +746,10 @@ impl Indexer {
             LiveBlockWrite::ParentMismatch { stored_parent } => {
                 return Ok(LiveBlockResult::ParentMismatch { stored_parent })
             }
+            LiveBlockWrite::HeightConflict { stored_hash } => {
+                return Ok(LiveBlockResult::HeightConflict { stored_hash })
+            }
         };
-
-        if let Err(error) = self.block_spool.store(height, block_hash, raw_block).await {
-            tracing::warn!(
-                height,
-                %error,
-                spool = ?self.block_spool.directory(),
-                "canonical block committed but recent-block spool write failed"
-            );
-        }
 
         Ok(LiveBlockResult::Indexed(LiveBlockOutcome {
             tx_count: transactions.len() as u32,
@@ -1270,6 +1302,30 @@ impl Indexer {
                                 stored_parent
                             );
                             recheck_now = !rechecking;
+                            break;
+                        }
+                        Ok(LiveBlockResult::HeightConflict { stored_hash }) => {
+                            println!(
+                                "   🔀 Block {} is stored as {} but the node has {}",
+                                height, stored_hash, source_block.hash
+                            );
+                            match self.include_stored_blocks(height).await? {
+                                Some(end) => {
+                                    println!(
+                                        "   🔀 Stored blocks {height}-{end} are above the indexed position; checking for a reorg"
+                                    );
+                                    recheck_now = !rechecking;
+                                }
+                                None => {
+                                    let error = format!(
+                                        "stored block {stored_hash} differs from the node's {} and the stored blocks from there up are not one chain of at most {} blocks on top of the indexed position; manual intervention required",
+                                        source_block.hash, self.config.max_reorg_depth
+                                    );
+                                    self.record_failure("live", height, &error).await?;
+                                    failure_state_active = true;
+                                    println!("   ❌ Block {} error: {}", height, error);
+                                }
+                            }
                             break;
                         }
                         Ok(LiveBlockResult::Indexed(LiveBlockOutcome {

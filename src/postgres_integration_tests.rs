@@ -2315,6 +2315,11 @@ async fn live_write_refuses_a_block_on_another_branch() {
         .unwrap();
     assert!(matches!(first, LiveBlockWrite::Written(_)));
 
+    assert_eq!(
+        w.get_checkpoint().await.unwrap(),
+        Some(from),
+        "the position is stored with the block"
+    );
     let refused = w
         .insert_live_block(to, &hash("b"), 1, &[tx("b", to)], &[], &on(&hash("other")))
         .await
@@ -2332,13 +2337,87 @@ async fn live_write_refuses_a_block_on_another_branch() {
     .unwrap();
     assert_eq!(written, 0);
     assert_eq!(address_row(&pool, miner).await, Some((50, 50, 0, 1)));
+    assert_eq!(w.get_checkpoint().await.unwrap(), Some(from));
 
     let accepted = w
         .insert_live_block(to, &hash("b"), 1, &[tx("b", to)], &[], &on(&hash("a")))
         .await
         .unwrap();
     assert!(matches!(accepted, LiveBlockWrite::Written(_)));
+    assert_eq!(w.get_checkpoint().await.unwrap(), Some(to));
     cleanup(&pool, from, to, &[miner]).await;
+}
+
+/// A different block at the same height is refused and nothing changes; the
+/// same block can be written again. Stored blocks above the position count as
+/// one branch only when they are linked and within the limit.
+#[tokio::test]
+async fn live_write_never_overwrites_a_different_block() {
+    use crate::db::postgres::LiveBlockWrite;
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (97_000_120u32, 97_000_124u32);
+    let miner = "tTESTconflictminer00000000000000000";
+    cleanup(&pool, from - 1, to, &[miner]).await;
+    let hash = |tag: &str| format!("97c{tag:0>61}");
+    let on = |parent: &str| ParsedBlockHeader {
+        previous_block_hash: parent.to_string(),
+        ..header(1_700_000_000)
+    };
+    let tx = |tag: &str, h: u32| coinbase_tx(&hash(tag), h, &hash(tag), miner, 50);
+
+    w.batch_insert_with_header_and_flows(from - 1, &hash("0"), 1, &[], &[], &header(1))
+        .await
+        .unwrap();
+    w.delete_state("last_success_at").await.unwrap();
+    for _ in 0..2 {
+        let written = w
+            .insert_live_block(from, &hash("a"), 1, &[tx("a", from)], &[], &on(&hash("0")))
+            .await
+            .unwrap();
+        assert!(matches!(written, LiveBlockWrite::Written(_)));
+    }
+    let conflict = w
+        .insert_live_block(from, &hash("b"), 1, &[tx("b", from)], &[], &on(&hash("0")))
+        .await
+        .unwrap();
+    assert!(
+        w.get_state("last_success_at").await.unwrap().is_some(),
+        "the heartbeat is stored with the block"
+    );
+    match conflict {
+        LiveBlockWrite::HeightConflict { stored_hash } => assert_eq!(stored_hash, hash("a")),
+        other => panic!("expected a height conflict, got {other:?}"),
+    }
+    assert_eq!(address_row(&pool, miner).await, Some((50, 50, 0, 1)));
+
+    for (height, tag, parent) in [(from + 1, "c", "a"), (from + 2, "d", "c")] {
+        w.batch_insert_with_header_and_flows(height, &hash(tag), 1, &[], &[], &on(&hash(parent)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.stored_chain_end(from, 3).await.unwrap(), Some(from + 2));
+    assert_eq!(w.stored_chain_end(from, 2).await.unwrap(), None, "too long");
+    assert_eq!(
+        w.stored_chain_end(from - 1, 9).await.unwrap(),
+        None,
+        "no block below"
+    );
+    w.batch_insert_with_header_and_flows(to, &hash("e"), 1, &[], &[], &on(&hash("d")))
+        .await
+        .unwrap();
+    assert_eq!(w.stored_chain_end(from, 9).await.unwrap(), None, "a gap");
+    w.batch_insert_with_header_and_flows(from + 3, &hash("f"), 1, &[], &[], &on(&hash("d")))
+        .await
+        .unwrap();
+    assert_eq!(w.stored_chain_end(from, 9).await.unwrap(), None, "unlinked");
+    assert_eq!(
+        w.stored_chain_end(to, 9).await.unwrap(),
+        None,
+        "does not extend the block below"
+    );
+    cleanup(&pool, from - 1, to, &[miner]).await;
 }
 
 /// A block that deserializes with this parent and height. `branch` makes the
@@ -2459,13 +2538,119 @@ impl SwitchingNode {
     }
 }
 
+/// Live settings for a node without gRPC and without local state.
+fn live_config(scratch: &std::path::Path, poll_secs: u64) -> crate::config::Config {
+    crate::config::Config {
+        zebra_state_path: scratch.join("no-state"),
+        database_url: std::env::var("DATABASE_URL").unwrap(),
+        batch_size: 100,
+        network: crate::config::Network::Mainnet,
+        max_open_files: 64,
+        zebra_grpc_url: None,
+        live_poll_interval_secs: poll_secs,
+        max_reorg_depth: 100,
+        grpc_payload_cache_blocks: 1,
+        grpc_payload_cache_bytes: 1_000_000,
+        grpc_payload_wait_ms: 10,
+        enable_full_block_grpc: false,
+        block_spool_path: scratch.join("spool"),
+        live_pipeline_capacity: 4,
+        orphan_capture_path: None,
+        block_source: crate::config::BlockSourceKind::Rpc,
+        rpc_concurrency: 1,
+    }
+}
+
+/// A stored block that does not extend the indexed position is not a branch
+/// that can be rolled back: the loop reports it and changes nothing.
+#[tokio::test]
+async fn live_loop_stops_at_a_disconnected_stored_block() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let base = 97_000_701u32;
+    let miner = "tTESTdisconnected000000000000000000";
+    let fixtures: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../tests/fixtures/parser-blocks.json")).unwrap();
+    let template = fixtures
+        .iter()
+        .find(|block| block["network"] == "mainnet" && block["height"] == 419_200)
+        .map(|block| hex::decode(block["hex"].as_str().unwrap()).unwrap())
+        .unwrap();
+    let (base_hash, base_raw) = chain_block(&template, &"00".repeat(32), base, 0);
+    let (next_hash, next_raw) = chain_block(&template, &base_hash, base + 1, 1);
+    let stray = format!("97d{:0>61}", "a");
+    let clear = || async {
+        cleanup(&pool, base, base + 1, &[miner]).await;
+        sqlx::query(
+            "DELETE FROM indexer_state WHERE key = 'last_indexed_height' OR key LIKE '%fail%'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    clear().await;
+    w.batch_insert_with_header_and_flows(base, &base_hash, 1, &[], &[], &header(1))
+        .await
+        .unwrap();
+    let other_parent = ParsedBlockHeader {
+        previous_block_hash: format!("97d{:0>61}", "b"),
+        ..header(1)
+    };
+    let tx = coinbase_tx(&stray, base + 1, &stray, miner, 50);
+    w.batch_insert_with_header_and_flows(base + 1, &stray, 1, &[tx], &[], &other_parent)
+        .await
+        .unwrap();
+    w.update_checkpoint("last_indexed_height", &base.to_string())
+        .await
+        .unwrap();
+
+    let node = std::sync::Arc::new(SwitchingNode {
+        base,
+        chains: vec![vec![base_hash.clone(), next_hash.clone()]],
+        raw: [(base_hash, base_raw), (next_hash, next_raw)].into(),
+        switches: Vec::new(),
+        current: 0.into(),
+        fail_once: None.into(),
+    });
+    let rpc = crate::db::ZebraRpc::for_url(&node.serve().await).unwrap();
+    let scratch = std::env::temp_dir().join(format!("zecblock-stray-{}", std::process::id()));
+    let indexer = crate::indexer::Indexer::new(live_config(&scratch, 1))
+        .await
+        .unwrap();
+    let live = tokio::spawn(async move { indexer.live_with_rpc(rpc).await });
+    let started = std::time::Instant::now();
+    // Two failures: it keeps refusing on the next poll as well.
+    while w
+        .get_checkpoint_key("consecutive_failure_count")
+        .await
+        .unwrap()
+        .unwrap_or(0)
+        < 2
+    {
+        assert!(!live.is_finished(), "live loop stopped");
+        assert!(started.elapsed().as_secs() < 30, "never reported");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    live.abort();
+    let _ = live.await;
+    assert_eq!(w.get_checkpoint().await.unwrap(), Some(base));
+    assert_eq!(
+        w.get_block_hash_at_height(base + 1).await.unwrap(),
+        Some(stray)
+    );
+    assert_eq!(address_row(&pool, miner).await, Some((50, 50, 0, 1)));
+    clear().await;
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 /// The node changes branch while the live loop is catching up: two blocks of
 /// the old branch are stored when the next hash comes from the new one. The
 /// loop must end on the new branch only, archive the old one and not report a
 /// failure.
 #[tokio::test]
 async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
-    live_branch_switch(97_000_201, false, None).await;
+    live_branch_switch(97_000_201, false, None, 0).await;
 }
 
 /// The node then returns to the first branch while the second is being
@@ -2473,7 +2658,7 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
 /// orphaned; only the block written from the second one is.
 #[tokio::test]
 async fn live_loop_recovers_when_the_node_switches_back() {
-    live_branch_switch(97_000_301, true, None).await;
+    live_branch_switch(97_000_301, true, None, 0).await;
 }
 
 /// As above, but the node fails once while the first branch is restored, so
@@ -2481,10 +2666,26 @@ async fn live_loop_recovers_when_the_node_switches_back() {
 /// must still clear the blocks it restores from the archive.
 #[tokio::test]
 async fn live_loop_links_orphans_after_an_interrupted_replacement() {
-    live_branch_switch(97_000_401, true, Some(97_000_404)).await;
+    live_branch_switch(97_000_401, true, Some(97_000_404), 0).await;
 }
 
-async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>) {
+/// Blocks stored above the indexed position by a writer that stopped before
+/// recording them, which then lose to another branch. They must be archived
+/// and rolled back, not overwritten with their transactions left behind.
+#[tokio::test]
+async fn live_loop_rolls_back_blocks_stored_above_its_position() {
+    live_branch_switch(97_000_501, false, None, 1).await;
+    live_branch_switch(97_000_601, false, None, 3).await;
+}
+
+/// `stored_above` old-branch blocks are stored, but not recorded, before the
+/// loop starts on a node that already has the new branch.
+async fn live_branch_switch(
+    base: u32,
+    switch_back: bool,
+    fail_once: Option<u32>,
+    stored_above: usize,
+) {
     let _serial = ROLLBACK_TESTS.lock().await;
     const POLL_SECS: u64 = 3;
     let pool = test_pool().await;
@@ -2553,7 +2754,26 @@ async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>
         .await
         .unwrap();
     let mut switches = vec![("getblockhash", serde_json::json!(base + 4))];
-    let (canonical, orphans) = if switch_back {
+    let mut chains = vec![old.clone(), new.clone(), old.clone(), old.clone()];
+    let payee = "tTESTstoredabove0000000000000000000";
+    let (canonical, orphans) = if stored_above > 0 {
+        for (i, hash) in old.iter().enumerate().take(stored_above + 1).skip(1) {
+            let header = ParsedBlockHeader {
+                previous_block_hash: old[i - 1].clone(),
+                ..header(1)
+            };
+            let height = base + i as u32;
+            let tx = coinbase_tx(hash, height, hash, payee, 50);
+            w.batch_insert_with_header_and_flows(height, hash, 1, &[tx], &[], &header)
+                .await
+                .unwrap();
+        }
+        assert_eq!(w.get_checkpoint().await.unwrap(), Some(base));
+        chains = vec![new.clone()];
+        switches.clear();
+        let orphans = (1..=stored_above).map(|i| (old[i].clone(), true)).collect();
+        (&new, orphans)
+    } else if switch_back {
         switches.push(("getblock", serde_json::json!(new[1])));
         if fail_once.is_some() {
             // Same chain again: arms the failure once the restore has begun.
@@ -2566,7 +2786,7 @@ async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>
     let end = base + canonical.len() as u32 - 1;
     let node = std::sync::Arc::new(SwitchingNode {
         base,
-        chains: vec![old.clone(), new.clone(), old.clone(), old.clone()],
+        chains,
         raw,
         switches,
         current: 0.into(),
@@ -2574,25 +2794,7 @@ async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>
     });
     let rpc = crate::db::ZebraRpc::for_url(&node.serve().await).unwrap();
     let scratch = std::env::temp_dir().join(format!("zecblock-switch-{}", std::process::id()));
-    let config = crate::config::Config {
-        zebra_state_path: scratch.join("no-state"),
-        database_url: std::env::var("DATABASE_URL").unwrap(),
-        batch_size: 100,
-        network: crate::config::Network::Mainnet,
-        max_open_files: 64,
-        zebra_grpc_url: None,
-        live_poll_interval_secs: POLL_SECS,
-        max_reorg_depth: 100,
-        grpc_payload_cache_blocks: 1,
-        grpc_payload_cache_bytes: 1_000_000,
-        grpc_payload_wait_ms: 10,
-        enable_full_block_grpc: false,
-        block_spool_path: scratch.join("spool"),
-        live_pipeline_capacity: 4,
-        orphan_capture_path: None,
-        block_source: crate::config::BlockSourceKind::Rpc,
-        rpc_concurrency: 1,
-    };
+    let config = live_config(&scratch, POLL_SECS);
     let indexer = crate::indexer::Indexer::new(config).await.unwrap();
     let started = std::time::Instant::now();
     let live = tokio::spawn(async move { indexer.live_with_rpc(rpc).await });
@@ -2643,6 +2845,15 @@ async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>
     .await
     .unwrap();
     assert_eq!(orphaned, orphans);
+    let left_behind: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM transactions WHERE txid = ANY($1)) + (SELECT COUNT(*) FROM address_transactions WHERE address = $2) + (SELECT COUNT(*) FROM addresses WHERE address = $2)",
+    )
+    .bind(&old)
+    .bind(payee)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left_behind, 0, "orphaned transactions must be removed");
     assert_eq!(
         w.get_state("last_failed_height").await.unwrap(),
         None,

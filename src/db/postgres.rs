@@ -240,6 +240,12 @@ pub enum LiveBlockWrite {
     ParentMismatch {
         stored_parent: String,
     },
+    /// Another block is already stored at this height, above the indexed
+    /// position. Nothing was written: overwriting it would leave its
+    /// transactions behind, so it has to be rolled back first.
+    HeightConflict {
+        stored_hash: String,
+    },
 }
 
 /// PostgreSQL connection and writer
@@ -392,8 +398,40 @@ impl PostgresWriter {
         }
     }
 
-    /// Persist the committed live height, heartbeat, and privacy-safe ingest
-    /// metrics in one round trip.
+    /// Highest stored block of the unbroken chain that starts at `height` and
+    /// extends the stored block below it. `None` when a block is missing or
+    /// unlinked, or the chain is longer than `max_blocks`. Used to roll back
+    /// blocks above the indexed position.
+    pub async fn stored_chain_end(
+        &self,
+        height: u32,
+        max_blocks: u32,
+    ) -> Result<Option<u32>, sqlx::Error> {
+        let Some(parent_height) = height.checked_sub(1) else {
+            return Ok(None);
+        };
+        let blocks: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT height, hash, previous_block_hash FROM blocks WHERE height >= $1 ORDER BY height LIMIT $2",
+        )
+        .bind(i64::from(parent_height))
+        .bind(i64::from(max_blocks) + 2)
+        .fetch_all(&self.pool)
+        .await?;
+        let has_parent = blocks
+            .first()
+            .is_some_and(|block| block.0 == i64::from(parent_height));
+        let linked = blocks.windows(2).all(|pair| {
+            pair[1].0 == pair[0].0 + 1 && pair[1].2.as_deref() == Some(pair[0].1.as_str())
+        });
+        let above = blocks.len().saturating_sub(1);
+        if !has_parent || !linked || above == 0 || above > max_blocks as usize {
+            return Ok(None);
+        }
+        Ok(blocks.last().and_then(|block| u32::try_from(block.0).ok()))
+    }
+
+    /// Persist the final heartbeat and privacy-safe ingest metrics of a
+    /// committed live block. Its height was stored with the block.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_live_progress(
         &self,
@@ -422,12 +460,8 @@ impl PostgresWriter {
             "queue_depth": queue_depth,
         })
         .to_string();
-        let keys = [
-            "last_indexed_height",
-            "last_success_at",
-            "last_live_metrics",
-        ];
-        let values = [height.to_string(), now, metrics];
+        let keys = ["last_success_at", "last_live_metrics"];
+        let values = [now, metrics];
 
         sqlx::query(
             r#"
@@ -491,9 +525,9 @@ impl PostgresWriter {
             .await?
         {
             LiveBlockWrite::Written(result) => Ok(result),
-            LiveBlockWrite::ParentMismatch { .. } => Err(sqlx::Error::Protocol(
-                "parent mismatch reported for an unchecked write".to_string(),
-            )),
+            LiveBlockWrite::ParentMismatch { .. } | LiveBlockWrite::HeightConflict { .. } => Err(
+                sqlx::Error::Protocol("live check reported for an unchecked write".to_string()),
+            ),
         }
     }
 
@@ -501,6 +535,9 @@ impl PostgresWriter {
     /// detection compares only the indexed tip, so without this check a branch
     /// switch during catch-up would leave a stale block under a canonical one.
     /// A missing block below is allowed: that is where indexing started.
+    ///
+    /// The indexed position and heartbeat move in the same transaction, so a
+    /// crash can never leave a block above the position.
     pub async fn insert_live_block(
         &self,
         height: u32,
@@ -523,7 +560,7 @@ impl PostgresWriter {
         transactions: &[Transaction],
         flows: &[ShieldedFlow],
         header: &crate::db::ParsedBlockHeader,
-        require_parent: bool,
+        live: bool,
     ) -> Result<LiveBlockWrite, sqlx::Error> {
         let total_start = Instant::now();
         let mut metrics = BlockWriteMetrics::default();
@@ -547,7 +584,7 @@ impl PostgresWriter {
             .await?;
         // Rollback takes the exclusive form of the lock above, so the block
         // below cannot change between this check and the commit.
-        if require_parent {
+        if live {
             if let Some(parent_height) = height.checked_sub(1) {
                 let stored_parent: Option<String> =
                     sqlx::query_scalar("SELECT hash FROM blocks WHERE height = $1")
@@ -569,11 +606,18 @@ impl PostgresWriter {
             .bind(height as i32)
             .execute(&mut *db_tx)
             .await?;
-        let is_replay: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM blocks WHERE height=$1)")
+        let stored_hash: Option<String> =
+            sqlx::query_scalar("SELECT hash FROM blocks WHERE height=$1")
                 .bind(height as i64)
-                .fetch_one(&mut *db_tx)
+                .fetch_optional(&mut *db_tx)
                 .await?;
+        let is_replay = stored_hash.is_some();
+        if live {
+            if let Some(stored_hash) = stored_hash.filter(|stored| stored != hash) {
+                db_tx.rollback().await?;
+                return Ok(LiveBlockWrite::HeightConflict { stored_hash });
+            }
+        }
         let mut count = 0u64;
 
         // Calculate block-level aggregates. One unknown non-coinbase fee makes
@@ -942,6 +986,17 @@ impl PostgresWriter {
         }
         metrics.address_summaries_us = addresses_start.elapsed().as_micros() as u64;
 
+        if live {
+            sqlx::query(
+                r#"INSERT INTO indexer_state (key, value, updated_at)
+                   VALUES ('last_indexed_height', $1, NOW()), ('last_success_at', $2, NOW())
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()"#,
+            )
+            .bind(height.to_string())
+            .bind(crate::util::unix_timestamp_secs().to_string())
+            .execute(&mut *db_tx)
+            .await?;
+        }
         let commit_start = Instant::now();
         db_tx.commit().await?;
         metrics.commit_us = commit_start.elapsed().as_micros() as u64;
