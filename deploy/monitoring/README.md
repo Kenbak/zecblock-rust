@@ -267,6 +267,9 @@ alert; the critical end-of-support and NEAR key alerts mute their warnings.
 - NEAR Intents key (primary, from `check-ops-health.sh`): `NearKeyExpiringSoon`
   (< 14 days, warning), `NearKeyExpiringImminent` (< 3 days, critical); an
   expired or rejected key fails the `near_key` ops check (`OpsCheckDegraded`).
+- Scheduled jobs (from `check-ops-health.sh`): `ScheduledJobsFailing` (warning), a
+  systemd job that has kept failing for three hours. This includes the analytics
+  freshness job, which fails when a mainnet cron job's data is too old.
 - Indexer: `IndexerUnhealthy` (critical), `IndexerHealthCheckStale`, and
   `IndexerHealthCheckMissing` (a `mainnet-primary` or `testnet` host with no
   indexer health metrics for 30 m). Testnet runs the same

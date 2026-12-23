@@ -713,6 +713,31 @@ tests:
         alertname: CaptureAuditFailing
         exp_alerts: []
 
+  - name: a scheduled job that keeps failing warns once, and only while it fails
+    interval: 1m
+    input_series:
+      - series: 'zecblock_ops_check_ok{instance="10.77.0.1:9100",host="primary",check="jobs",name="Scheduled jobs"}'
+        values: '1x5 0x20 1x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ScheduledJobsFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ScheduledJobsFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "10.77.0.1:9100", host: primary, check: jobs, name: "Scheduled jobs"}
+            exp_annotations:
+              title: "Scheduled job keeps failing"
+              summary: "At least one scheduled job on this server has been failing for three hours or more."
+              impact: "Part of the website or API may show old data."
+              action: "Find the job with systemctl --failed, then read its log: journalctl -u NAME -n 50. If it is cipherscan-analytics-freshness, its log names the stale jobs."
+      - eval_time: 20m
+        alertname: OpsCheckDegraded
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ScheduledJobsFailing
+        exp_alerts: []
+
   - name: NEAR key warns two weeks ahead
     interval: 1m
     input_series:
