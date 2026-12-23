@@ -2368,21 +2368,23 @@ fn chain_block(template: &[u8], parent: &str, height: u32, branch: u8) -> (Strin
 
 struct SwitchingNode {
     base: u32,
-    /// Canonical hashes from `base` before and after the switch.
-    branches: [Vec<String>; 2],
+    /// Canonical hashes from `base`, in the order the node adopts them.
+    chains: Vec<Vec<String>>,
     raw: std::collections::HashMap<String, Vec<u8>>,
-    /// Asking for this height's hash moves the node to the second branch.
-    switch_at: u32,
-    switched: std::sync::atomic::AtomicBool,
+    /// The request (method, first parameter) that moves the node to the next chain.
+    switches: Vec<(&'static str, serde_json::Value)>,
+    current: std::sync::Mutex<usize>,
 }
 
 impl SwitchingNode {
     fn answer(&self, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
-        use std::sync::atomic::Ordering::SeqCst;
-        if method == "getblockhash" && params[0] == self.switch_at {
-            self.switched.store(true, SeqCst);
+        let mut current = self.current.lock().unwrap();
+        if let Some((at, value)) = self.switches.get(*current) {
+            if method == *at && params[0] == *value {
+                *current += 1;
+            }
         }
-        let chain = &self.branches[usize::from(self.switched.load(SeqCst))];
+        let chain = &self.chains[*current];
         match method {
             "getblockcount" => Some(serde_json::json!(self.base as usize + chain.len() - 1)),
             "getblockhash" => {
@@ -2454,11 +2456,22 @@ impl SwitchingNode {
 /// failure.
 #[tokio::test]
 async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
+    live_branch_switch(97_000_201, false).await;
+}
+
+/// The node then returns to the first branch while the second is being
+/// written. The first branch is canonical again and must not stay archived as
+/// orphaned; only the block written from the second one is.
+#[tokio::test]
+async fn live_loop_recovers_when_the_node_switches_back() {
+    live_branch_switch(97_000_301, true).await;
+}
+
+async fn live_branch_switch(base: u32, switch_back: bool) {
     let _serial = ROLLBACK_TESTS.lock().await;
     const POLL_SECS: u64 = 3;
     let pool = test_pool().await;
     let w = writer().await;
-    let base = 97_000_201u32;
     let fixtures: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("../tests/fixtures/parser-blocks.json")).unwrap();
     let template = fixtures
@@ -2521,12 +2534,20 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
     w.update_checkpoint("last_indexed_height", &base.to_string())
         .await
         .unwrap();
+    let mut switches = vec![("getblockhash", serde_json::json!(base + 3))];
+    let (canonical, orphans) = if switch_back {
+        switches.push(("getblock", serde_json::json!(new[1])));
+        (&old, vec![(new[1].clone(), true)])
+    } else {
+        (&new, vec![(old[1].clone(), true), (old[2].clone(), true)])
+    };
+    let end = base + canonical.len() as u32 - 1;
     let node = std::sync::Arc::new(SwitchingNode {
         base,
-        branches: [old.clone(), new.clone()],
+        chains: vec![old.clone(), new.clone(), old.clone()],
         raw,
-        switch_at: base + 3,
-        switched: false.into(),
+        switches,
+        current: 0.into(),
     });
     let rpc = crate::db::ZebraRpc::for_url(&node.serve().await).unwrap();
     let scratch = std::env::temp_dir().join(format!("zecblock-switch-{}", std::process::id()));
@@ -2552,7 +2573,12 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
     let indexer = crate::indexer::Indexer::new(config).await.unwrap();
     let started = std::time::Instant::now();
     let live = tokio::spawn(async move { indexer.live_with_rpc(rpc).await });
-    while w.get_checkpoint().await.unwrap() != Some(tip) {
+    while w.get_checkpoint().await.unwrap() != Some(end) {
+        assert_eq!(
+            w.get_state("last_failed_height").await.unwrap(),
+            None,
+            "a branch switch is not an indexing failure"
+        );
         assert!(!live.is_finished(), "live loop stopped");
         assert!(
             started.elapsed().as_secs() < 30,
@@ -2565,8 +2591,10 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
     live.abort();
     let _ = live.await;
 
+    // The first recheck is immediate; a second switch in a row waits for a poll.
+    let polls = if switch_back { 2.9 } else { 1.9 };
     assert!(
-        elapsed.as_secs_f64() < POLL_SECS as f64 * 1.9,
+        elapsed.as_secs_f64() < POLL_SECS as f64 * polls,
         "the reorg check waited for another poll: {elapsed:?}"
     );
     let stored: Vec<String> = sqlx::query_scalar(
@@ -2577,7 +2605,7 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(stored, new);
+    assert_eq!(&stored, canonical);
     let orphaned: Vec<(String, bool)> = sqlx::query_as(
         r#"SELECT b.hash, b.raw_hex IS NOT NULL AND EXISTS (
                       SELECT 1 FROM orphaned_transactions t WHERE t.block_hash = b.hash)
@@ -2588,10 +2616,7 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        orphaned,
-        vec![(old[1].clone(), true), (old[2].clone(), true)]
-    );
+    assert_eq!(orphaned, orphans);
     assert_eq!(
         w.get_state("last_failed_height").await.unwrap(),
         None,
@@ -2600,4 +2625,74 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
 
     clear().await;
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Cases where removing a delta is not enough: a transaction with a second
+/// movement row left by an interrupted write, and an older block whose time is
+/// later than every recent one.
+#[tokio::test]
+async fn rollback_summaries_match_the_ledger_in_unusual_histories() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let from = 97_010_000u32;
+    let to = from + 5_001;
+    let (payee, late) = (
+        "tTESTunusualpayee00000000000000000",
+        "tTESTunusuallate000000000000000000",
+    );
+    let id = |tag: &str| format!("97a{tag:0>61}");
+    let clear = || async {
+        clear_stale_archives(&pool, &[], &["a", "b", "c", "d", "e", "f"].map(id)).await;
+        for table in ["transaction_outputs", "transaction_inputs"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE txid LIKE '97a%'"))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        cleanup(&pool, from, to, &[payee, late]).await;
+    };
+    let write = |height: u32,
+                 block: &'static str,
+                 time: u64,
+                 tx: &'static str,
+                 to: &'static str| {
+        let w = &w;
+        async move {
+            let (block, tx) = (format!("97a{block:0>61}"), format!("97a{tx:0>61}"));
+            let tx = coinbase_tx(&tx, height, &block, to, 10);
+            w.batch_insert_with_header_and_flows(height, &block, time, &[tx], &[], &header(time))
+                .await
+                .unwrap();
+        }
+    };
+    clear().await;
+
+    // X is stored at one height, replaced there without a rollback, then
+    // mined again above it.
+    write(from, "a", 1_700_000_000, "1", payee).await;
+    write(from + 1, "b", 1_700_000_100, "2", payee).await;
+    write(from + 1, "c", 1_700_000_100, "3", late).await;
+    write(from + 2, "d", 1_700_000_200, "2", payee).await;
+    w.rollback_from_height(from + 2, "duplicate movement")
+        .await
+        .unwrap();
+    assert_eq!(address_row(&pool, payee).await, Some((10, 10, 0, 1)));
+    clear().await;
+
+    const T: u64 = 1_700_000_000;
+    write(from, "a", T + 5_399, "4", late).await;
+    write(from + 5_000, "e", T + 5_005, "5", late).await;
+    write(from + 5_001, "f", T + 5_400, "6", late).await;
+    w.rollback_from_height(from + 5_001, "late old block")
+        .await
+        .unwrap();
+    let last_seen: i64 =
+        sqlx::query_scalar("SELECT last_seen::bigint FROM addresses WHERE address = $1")
+            .bind(late)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(last_seen, T as i64 + 5_399);
+    clear().await;
 }

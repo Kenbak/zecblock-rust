@@ -70,11 +70,18 @@ pub(crate) fn coinbase_miner_address(
 /// level (2 s, under a tenth of the 25-second block interval).
 const SLOW_BLOCK_WRITE_US: u64 = 2_000_000;
 
-/// Blocks below an address's newest surviving row that `last_seen` is
-/// recomputed from. Header times are not ordered by height, but consensus
-/// keeps them within 90 minutes of the median time past, so rows further back
-/// than this cannot hold the maximum at any spacing above about one second.
+/// Blocks below an address's newest surviving row that `last_seen` is read
+/// from first. Header times are not ordered by height, so the result is used
+/// only when no older block can be later (see [`MAX_TIME_ABOVE_MEDIAN_SECS`]).
 const LAST_SEEN_WINDOW_BLOCKS: i32 = 5_000;
+
+/// Consensus: a header is later than the median of the 11 before it, by at
+/// most this much. The median never decreases, so no block at or below a
+/// height can be this much later than the block at that height.
+const MAX_TIME_ABOVE_MEDIAN_SECS: i64 = 90 * 60;
+
+/// Testnet enforces the upper bound from this height, mainnet from the start.
+const MEDIAN_TIME_RULE_HEIGHT: i32 = 653_606;
 
 /// Upper bound on address-summary advisory locks one transaction takes.
 /// It must stay a power of two (the bucket is a bit mask) and well below
@@ -1840,15 +1847,17 @@ impl PostgresWriter {
     async fn remove_evicted_transactions(
         db_tx: &mut sqlx::Transaction<'_, Postgres>,
     ) -> Result<i64, sqlx::Error> {
-        // Each touched address loses exactly the removed movement rows. All
-        // rows of a removed transaction go, so its distinct count is exact.
+        // Each touched address loses exactly the removed movement rows. A
+        // transaction normally has one row per address; an interrupted write
+        // can leave a second one at another height, and then the count is
+        // taken from the ledger instead.
         // Applying these deltas keeps the cost per block independent of an
         // address's history (a funding-stream address has millions of rows).
         sqlx::query(
             r#"CREATE TEMP TABLE evicted_address_deltas ON COMMIT DROP AS
                SELECT address,
                       SUM(value_out) AS received, SUM(value_in) AS sent,
-                      COUNT(DISTINCT txid) AS transactions,
+                      COUNT(DISTINCT txid) AS transactions, COUNT(*) AS movements,
                       MIN(block_time) AS earliest, MAX(block_time) AS latest
                FROM address_transactions
                WHERE txid IN (SELECT txid FROM evicted_txids)
@@ -1889,31 +1898,44 @@ impl PostgresWriter {
         // first_seen/last_seen are recomputed only when a removed row held
         // the boundary; the subqueries run for those addresses alone. A tip
         // rollback always removes the newest row of the funding-stream
-        // addresses, so last_seen reads only their recent rows.
+        // addresses, so last_seen reads their recent rows when those decide.
         sqlx::query(
             r#"UPDATE addresses summary
                SET balance = summary.balance - (delta.received - delta.sent),
                    total_received = summary.total_received - delta.received,
                    total_sent = summary.total_sent - delta.sent,
-                   tx_count = summary.tx_count - delta.transactions,
+                   tx_count = CASE WHEN delta.movements = delta.transactions
+                       THEN summary.tx_count - delta.transactions
+                       ELSE (SELECT COUNT(DISTINCT at.txid) FROM address_transactions at
+                             WHERE at.address = summary.address) END,
                    first_seen = CASE WHEN delta.earliest <= summary.first_seen
                        THEN (SELECT MIN(at.block_time) FROM address_transactions at
                              WHERE at.address = summary.address)
                        ELSE summary.first_seen END,
                    last_seen = CASE WHEN delta.latest >= summary.last_seen
-                       THEN (SELECT MAX(at.block_time) FROM address_transactions at
-                             WHERE at.address = summary.address
-                               AND at.block_height > (
-                                   SELECT MAX(latest.block_height)
-                                   FROM address_transactions latest
-                                   WHERE latest.address = summary.address
-                               ) - $1)
+                       THEN COALESCE(
+                           (SELECT recent.newest
+                            FROM (SELECT MAX(latest.block_height) - $1 AS height
+                                  FROM address_transactions latest
+                                  WHERE latest.address = summary.address) edge
+                            JOIN blocks edge_block ON edge_block.height = edge.height
+                            CROSS JOIN LATERAL (
+                                SELECT MAX(at.block_time) AS newest
+                                FROM address_transactions at
+                                WHERE at.address = summary.address
+                                  AND at.block_height > edge.height) recent
+                            WHERE edge.height >= $2
+                              AND recent.newest >= edge_block.timestamp + $3),
+                           (SELECT MAX(at.block_time) FROM address_transactions at
+                            WHERE at.address = summary.address))
                        ELSE summary.last_seen END,
                    updated_at = NOW()
                FROM evicted_address_deltas delta
                WHERE summary.address = delta.address"#,
         )
         .bind(LAST_SEEN_WINDOW_BLOCKS)
+        .bind(MEDIAN_TIME_RULE_HEIGHT)
+        .bind(MAX_TIME_ABOVE_MEDIAN_SECS)
         .execute(&mut **db_tx)
         .await?;
         sqlx::query(
@@ -2115,13 +2137,15 @@ impl PostgresWriter {
         fork_height: u32,
         last_height: u32,
     ) -> Result<(), sqlx::Error> {
-        // Backfill canonical_hash from the (now re-indexed) blocks table
+        // Set canonical_hash from the (now re-indexed) blocks table. A value
+        // from an earlier, interrupted re-index can be stale: the node may
+        // have changed branch again since.
         sqlx::query(
             r#"UPDATE orphaned_blocks ob
                SET canonical_hash = b.hash
                FROM blocks b
                WHERE ob.height = b.height
-               AND ob.canonical_hash IS NULL
+               AND ob.canonical_hash IS DISTINCT FROM b.hash
                AND ob.height >= $1 AND ob.height <= $2"#,
         )
         .bind(fork_height as i64)
