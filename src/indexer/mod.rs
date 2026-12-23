@@ -714,6 +714,17 @@ impl Indexer {
         let needs_ironwood_root =
             Self::apply_node_block_info(rpc, height, block_hash, &mut header).await?;
 
+        // Before the commit: a restart never revisits a committed block, and a
+        // file for a refused block is harmless because names include the hash.
+        if let Err(error) = self.block_spool.store(height, block_hash, raw_block).await {
+            tracing::warn!(
+                height,
+                %error,
+                spool = ?self.block_spool.directory(),
+                "recent-block spool write failed; indexing the block without it"
+            );
+        }
+
         let written = match self
             .postgres
             .insert_live_block(
@@ -735,15 +746,6 @@ impl Indexer {
                 return Ok(LiveBlockResult::HeightConflict { stored_hash })
             }
         };
-
-        if let Err(error) = self.block_spool.store(height, block_hash, raw_block).await {
-            tracing::warn!(
-                height,
-                %error,
-                spool = ?self.block_spool.directory(),
-                "canonical block committed but recent-block spool write failed"
-            );
-        }
 
         Ok(LiveBlockResult::Indexed(LiveBlockOutcome {
             tx_count: transactions.len() as u32,
@@ -1312,7 +1314,7 @@ impl Indexer {
                                 }
                                 None => {
                                     let error = format!(
-                                        "stored block {stored_hash} differs from the node's {} and the blocks above it are not one chain of at most {} blocks; manual intervention required",
+                                        "stored block {stored_hash} differs from the node's {} and the stored blocks from there up are not one chain of at most {} blocks on top of the indexed position; manual intervention required",
                                         source_block.hash, self.config.max_reorg_depth
                                     );
                                     self.record_failure("live", height, &error).await?;

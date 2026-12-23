@@ -398,32 +398,40 @@ impl PostgresWriter {
         }
     }
 
-    /// Highest stored block of the unbroken chain that starts at `height`, or
-    /// `None` when that chain is longer than `max_blocks` or another block is
-    /// stored above it. Used to roll back blocks above the indexed position.
+    /// Highest stored block of the unbroken chain that starts at `height` and
+    /// extends the stored block below it. `None` when a block is missing or
+    /// unlinked, or the chain is longer than `max_blocks`. Used to roll back
+    /// blocks above the indexed position.
     pub async fn stored_chain_end(
         &self,
         height: u32,
         max_blocks: u32,
     ) -> Result<Option<u32>, sqlx::Error> {
+        let Some(parent_height) = height.checked_sub(1) else {
+            return Ok(None);
+        };
         let blocks: Vec<(i64, String, Option<String>)> = sqlx::query_as(
             "SELECT height, hash, previous_block_hash FROM blocks WHERE height >= $1 ORDER BY height LIMIT $2",
         )
-        .bind(height as i64)
-        .bind(i64::from(max_blocks) + 1)
+        .bind(i64::from(parent_height))
+        .bind(i64::from(max_blocks) + 2)
         .fetch_all(&self.pool)
         .await?;
+        let has_parent = blocks
+            .first()
+            .is_some_and(|block| block.0 == i64::from(parent_height));
         let linked = blocks.windows(2).all(|pair| {
             pair[1].0 == pair[0].0 + 1 && pair[1].2.as_deref() == Some(pair[0].1.as_str())
         });
-        if !linked || blocks.len() > max_blocks as usize {
+        let above = blocks.len().saturating_sub(1);
+        if !has_parent || !linked || above == 0 || above > max_blocks as usize {
             return Ok(None);
         }
         Ok(blocks.last().and_then(|block| u32::try_from(block.0).ok()))
     }
 
-    /// Persist the heartbeat and privacy-safe ingest metrics of a committed
-    /// live block. Its height was stored with the block.
+    /// Persist the final heartbeat and privacy-safe ingest metrics of a
+    /// committed live block. Its height was stored with the block.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_live_progress(
         &self,
@@ -528,8 +536,8 @@ impl PostgresWriter {
     /// switch during catch-up would leave a stale block under a canonical one.
     /// A missing block below is allowed: that is where indexing started.
     ///
-    /// The indexed position moves in the same transaction, so a crash can
-    /// never leave a block above it.
+    /// The indexed position and heartbeat move in the same transaction, so a
+    /// crash can never leave a block above the position.
     pub async fn insert_live_block(
         &self,
         height: u32,
@@ -981,10 +989,11 @@ impl PostgresWriter {
         if live {
             sqlx::query(
                 r#"INSERT INTO indexer_state (key, value, updated_at)
-                   VALUES ('last_indexed_height', $1, NOW())
+                   VALUES ('last_indexed_height', $1, NOW()), ('last_success_at', $2, NOW())
                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()"#,
             )
             .bind(height.to_string())
+            .bind(crate::util::unix_timestamp_secs().to_string())
             .execute(&mut *db_tx)
             .await?;
         }
