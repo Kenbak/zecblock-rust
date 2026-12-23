@@ -7,6 +7,7 @@ mod transactions;
 pub use transactions::TransactionParser;
 
 use crate::config::Config;
+use crate::db::postgres::LiveBlockWrite;
 use crate::db::{BlockSource, BlockSpool, PostgresWriter, SourcedBlock, ZebraState};
 use crate::models::ShieldedFlow;
 use crate::util::unix_timestamp_secs;
@@ -27,6 +28,17 @@ struct LiveBlockOutcome {
     /// be fetched from `z_gettreestate`.
     needs_ironwood_root: bool,
     final_orchard_root: Option<String>,
+}
+
+/// Result of indexing one block at the live tip.
+#[derive(Debug)]
+enum LiveBlockResult {
+    Indexed(LiveBlockOutcome),
+    /// The block does not extend the stored block below it. Nothing was
+    /// written; the chain has to be checked for a reorg first.
+    ParentMismatch {
+        stored_parent: String,
+    },
 }
 
 /// What `replace_stale_block` changed at one height.
@@ -672,16 +684,16 @@ impl Indexer {
         height: u32,
         block_hash: &str,
         raw_block: &[u8],
-    ) -> Result<LiveBlockOutcome, String> {
+    ) -> Result<LiveBlockResult, String> {
         let (mut transactions, mut header) =
             self.parse_encoded_block(height, block_hash, raw_block)?;
         let flows = self.resolve_live_prevouts(rpc, &mut transactions).await?;
         let needs_ironwood_root =
             Self::apply_node_block_info(rpc, height, block_hash, &mut header).await?;
 
-        let (_, flow_count) = self
+        let written = match self
             .postgres
-            .batch_insert_with_header_and_flows(
+            .insert_live_block(
                 height,
                 block_hash,
                 header.time,
@@ -690,7 +702,13 @@ impl Indexer {
                 &header,
             )
             .await
-            .map_err(|e| format!("DB insert error: {e}"))?;
+            .map_err(|e| format!("DB insert error: {e}"))?
+        {
+            LiveBlockWrite::Written(written) => written,
+            LiveBlockWrite::ParentMismatch { stored_parent } => {
+                return Ok(LiveBlockResult::ParentMismatch { stored_parent })
+            }
+        };
 
         if let Err(error) = self.block_spool.store(height, block_hash, raw_block).await {
             tracing::warn!(
@@ -701,12 +719,12 @@ impl Indexer {
             );
         }
 
-        Ok(LiveBlockOutcome {
+        Ok(LiveBlockResult::Indexed(LiveBlockOutcome {
             tx_count: transactions.len() as u32,
-            flow_count: flow_count as u32,
+            flow_count: written.flow_count as u32,
             needs_ironwood_root,
             final_orchard_root: header.final_orchard_root,
-        })
+        }))
     }
 
     /// Replace one historical block that is not on the node's chain with the
@@ -870,7 +888,7 @@ impl Indexer {
         rpc: &crate::db::ZebraRpc,
         height: u32,
         block_hash: &str,
-    ) -> Result<LiveBlockOutcome, String> {
+    ) -> Result<LiveBlockResult, String> {
         let raw_hex = rpc.get_raw_block_hex(block_hash).await?;
         let raw_block =
             hex::decode(raw_hex).map_err(|e| format!("Invalid raw block hex at {height}: {e}"))?;
@@ -1007,17 +1025,19 @@ impl Indexer {
     /// Uses gRPC streaming for instant block notifications when available,
     /// falls back to bounded JSON-RPC polling otherwise.
     pub async fn live(&self) -> Result<(), String> {
+        self.live_with_rpc(crate::db::ZebraRpc::from_env()?).await
+    }
+
+    /// [`Self::live`] with a given node client instead of one from the environment.
+    pub async fn live_with_rpc(&self, rpc: crate::db::ZebraRpc) -> Result<(), String> {
         use crate::db::grpc::proto::BlockHashAndHeight;
-        use crate::db::{
-            connect_chain_tip_stream, supervise_block_stream, BlockPayloadCache, ZebraRpc,
-        };
+        use crate::db::{connect_chain_tip_stream, supervise_block_stream, BlockPayloadCache};
         use tonic::Streaming;
 
         println!("🔴 Starting live indexer...");
         println!("   Press Ctrl+C to stop");
         println!("────────────────────────────────────────────────────────────");
 
-        let rpc = ZebraRpc::from_env()?;
         println!("   ✅ JSON-RPC client initialized");
         tokio::spawn(crate::db::observations::observe_local_tip(
             rpc.clone(),
@@ -1082,9 +1102,16 @@ impl Indexer {
             println!("   ℹ️ ZEBRA_GRPC_URL not set — using configured fallback polling");
         }
 
+        // Set after a parent mismatch so the reorg check runs at once instead of
+        // waiting for the next tip. Consecutive mismatches fall back to the
+        // normal trigger, so a node that keeps switching cannot cause a spin.
+        let mut recheck_now = false;
         loop {
+            let rechecking = std::mem::take(&mut recheck_now);
             // Wait for trigger: gRPC tip notification OR configured polling timeout
-            if let Some(ref mut stream) = grpc_stream {
+            if rechecking {
+                // The chain just changed under the last batch.
+            } else if let Some(ref mut stream) = grpc_stream {
                 tokio::select! {
                     msg = stream.message() => {
                         match msg {
@@ -1228,12 +1255,23 @@ impl Indexer {
                     };
 
                     match result {
-                        Ok(LiveBlockOutcome {
+                        Ok(LiveBlockResult::ParentMismatch { stored_parent }) => {
+                            println!(
+                                "   🔀 Block {} ({}) does not extend stored block {} ({}); checking for a reorg",
+                                height,
+                                source_block.hash,
+                                height.saturating_sub(1),
+                                stored_parent
+                            );
+                            recheck_now = !rechecking;
+                            break;
+                        }
+                        Ok(LiveBlockResult::Indexed(LiveBlockOutcome {
                             tx_count,
                             flow_count,
                             needs_ironwood_root,
                             final_orchard_root,
-                        }) => {
+                        })) => {
                             if needs_ironwood_root
                                 && ironwood_root_sender
                                     .try_send(IronwoodRootRequest {

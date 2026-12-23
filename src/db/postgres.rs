@@ -70,6 +70,12 @@ pub(crate) fn coinbase_miner_address(
 /// level (2 s, under a tenth of the 25-second block interval).
 const SLOW_BLOCK_WRITE_US: u64 = 2_000_000;
 
+/// Blocks below an address's newest surviving row that `last_seen` is
+/// recomputed from. Header times are not ordered by height, but consensus
+/// keeps them within 90 minutes of the median time past, so rows further back
+/// than this cannot hold the maximum at any spacing above about one second.
+const LAST_SEEN_WINDOW_BLOCKS: i32 = 5_000;
+
 /// Upper bound on address-summary advisory locks one transaction takes.
 /// It must stay a power of two (the bucket is a bit mask) and well below
 /// PostgreSQL's shared lock table, which is about
@@ -216,6 +222,17 @@ pub struct BlockSizeRepair {
     pub incorrect: u64,
     /// Blocks skipped because their transaction rows are incomplete.
     pub incomplete: u64,
+}
+
+/// Outcome of writing a block at the live tip.
+#[derive(Debug)]
+pub enum LiveBlockWrite {
+    Written(BlockWriteResult),
+    /// The stored block below is not this block's parent, so the node changed
+    /// branch between the two fetches. Nothing was written.
+    ParentMismatch {
+        stored_parent: String,
+    },
 }
 
 /// PostgreSQL connection and writer
@@ -462,6 +479,45 @@ impl PostgresWriter {
         flows: &[ShieldedFlow],
         header: &crate::db::ParsedBlockHeader,
     ) -> Result<BlockWriteResult, sqlx::Error> {
+        match self
+            .write_block(height, hash, timestamp, transactions, flows, header, false)
+            .await?
+        {
+            LiveBlockWrite::Written(result) => Ok(result),
+            LiveBlockWrite::ParentMismatch { .. } => Err(sqlx::Error::Protocol(
+                "parent mismatch reported for an unchecked write".to_string(),
+            )),
+        }
+    }
+
+    /// Write a block that must extend the stored block below it. Reorg
+    /// detection compares only the indexed tip, so without this check a branch
+    /// switch during catch-up would leave a stale block under a canonical one.
+    /// A missing block below is allowed: that is where indexing started.
+    pub async fn insert_live_block(
+        &self,
+        height: u32,
+        hash: &str,
+        timestamp: u64,
+        transactions: &[Transaction],
+        flows: &[ShieldedFlow],
+        header: &crate::db::ParsedBlockHeader,
+    ) -> Result<LiveBlockWrite, sqlx::Error> {
+        self.write_block(height, hash, timestamp, transactions, flows, header, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_block(
+        &self,
+        height: u32,
+        hash: &str,
+        timestamp: u64,
+        transactions: &[Transaction],
+        flows: &[ShieldedFlow],
+        header: &crate::db::ParsedBlockHeader,
+        require_parent: bool,
+    ) -> Result<LiveBlockWrite, sqlx::Error> {
         let total_start = Instant::now();
         let mut metrics = BlockWriteMetrics::default();
         for tx in transactions {
@@ -482,6 +538,23 @@ impl PostgresWriter {
             .bind(Self::BLOCK_WRITE_LOCK)
             .execute(&mut *db_tx)
             .await?;
+        // Rollback takes the exclusive form of the lock above, so the block
+        // below cannot change between this check and the commit.
+        if require_parent {
+            if let Some(parent_height) = height.checked_sub(1) {
+                let stored_parent: Option<String> =
+                    sqlx::query_scalar("SELECT hash FROM blocks WHERE height = $1")
+                        .bind(parent_height as i64)
+                        .fetch_optional(&mut *db_tx)
+                        .await?;
+                if let Some(stored_parent) =
+                    stored_parent.filter(|stored| *stored != header.previous_block_hash)
+                {
+                    db_tx.rollback().await?;
+                    return Ok(LiveBlockWrite::ParentMismatch { stored_parent });
+                }
+            }
+        }
         // Serialize only duplicate writers for the same height. Distinct
         // backfill heights remain parallel, while replay detection is atomic.
         sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
@@ -896,11 +969,11 @@ impl PostgresWriter {
             log_block_write!(debug, "committed indexed block");
         }
 
-        Ok(BlockWriteResult {
+        Ok(LiveBlockWrite::Written(BlockWriteResult {
             transaction_count: count,
             flow_count,
             metrics,
-        })
+        }))
     }
 
     async fn reset_address_activity(
@@ -1720,110 +1793,21 @@ impl PostgresWriter {
         .execute(&mut *db_tx)
         .await?;
 
-        // Preserve the complete affected set before removing orphan movements.
-        sqlx::query(
-            r#"CREATE TEMP TABLE integrity_reorg_addresses
-               ON COMMIT DROP AS
-               SELECT DISTINCT address
-               FROM address_transactions
-               WHERE txid IN (
-                   SELECT txid FROM transactions WHERE block_height >= $1
-               )"#,
-        )
-        .bind(fork_height as i32)
-        .execute(&mut *db_tx)
-        .await?;
-        // Temporary tables are not analyzed by autovacuum. Without statistics,
-        // PostgreSQL assumes 1,360 touched addresses and can scan the entire
-        // movement ledger even for a one-block reorg affecting two addresses.
-        sqlx::query("ANALYZE integrity_reorg_addresses")
+        sqlx::query("CREATE TEMP TABLE evicted_txids (txid text PRIMARY KEY) ON COMMIT DROP")
             .execute(&mut *db_tx)
             .await?;
-        // Outputs on the surviving chain must no longer point at orphan spends.
         sqlx::query(
-            r#"UPDATE transaction_outputs
-               SET spent = FALSE, spent_txid = NULL, spent_at = NULL
-               WHERE spent_txid IN (
-                   SELECT txid FROM transactions WHERE block_height >= $1
-               )"#,
+            "INSERT INTO evicted_txids SELECT txid FROM transactions WHERE block_height >= $1",
         )
         .bind(fork_height as i64)
         .execute(&mut *db_tx)
         .await?;
-
-        // Delete dependent rows using txid index (fast)
-        sqlx::query(
-            "DELETE FROM address_transactions WHERE txid IN (SELECT txid FROM transactions WHERE block_height >= $1)"
-        )
-        .bind(fork_height as i64)
-        .execute(&mut *db_tx)
-        .await?;
-
-        // Rebuild summaries from the surviving idempotent movement ledger.
-        sqlx::query(&format!(
-            r#"INSERT INTO addresses (
-                   address, balance, total_received, total_sent,
-                   tx_count, first_seen, last_seen, address_type, updated_at
-               )
-               SELECT at.address,
-                      SUM(at.value_out) - SUM(at.value_in),
-                      SUM(at.value_out), SUM(at.value_in),
-                      COUNT(DISTINCT at.txid),
-                      MIN(at.block_time), MAX(at.block_time),
-                      {address_type}, NOW()
-               FROM address_transactions at
-               JOIN integrity_reorg_addresses touched ON touched.address = at.address
-               GROUP BY at.address
-               ON CONFLICT (address) DO UPDATE SET
-                   balance = EXCLUDED.balance,
-                   total_received = EXCLUDED.total_received,
-                   total_sent = EXCLUDED.total_sent,
-                   tx_count = EXCLUDED.tx_count,
-                   first_seen = EXCLUDED.first_seen,
-                   last_seen = EXCLUDED.last_seen,
-                   updated_at = NOW()"#,
-            address_type = address_type_sql("at.address")
-        ))
-        .execute(&mut *db_tx)
-        .await?;
-        sqlx::query(
-            r#"DELETE FROM addresses a
-               USING integrity_reorg_addresses touched
-               WHERE a.address = touched.address
-                 AND NOT EXISTS (
-                     SELECT 1 FROM address_transactions at
-                     WHERE at.address = a.address
-                 )"#,
-        )
-        .execute(&mut *db_tx)
-        .await?;
-
-        sqlx::query(
-            "DELETE FROM shielded_flows WHERE txid IN (SELECT txid FROM transactions WHERE block_height >= $1)"
-        )
-        .bind(fork_height as i64)
-        .execute(&mut *db_tx)
-        .await?;
-
-        sqlx::query(
-            "DELETE FROM transaction_inputs WHERE txid IN (SELECT txid FROM transactions WHERE block_height >= $1)"
-        )
-        .bind(fork_height as i64)
-        .execute(&mut *db_tx)
-        .await?;
-
-        sqlx::query(
-            "DELETE FROM transaction_outputs WHERE txid IN (SELECT txid FROM transactions WHERE block_height >= $1)"
-        )
-        .bind(fork_height as i64)
-        .execute(&mut *db_tx)
-        .await?;
-
-        // Delete transactions and blocks
-        sqlx::query("DELETE FROM transactions WHERE block_height >= $1")
-            .bind(fork_height as i64)
+        // Temporary tables are not analyzed by autovacuum. Without statistics
+        // PostgreSQL can scan whole ledgers even for a one-block reorg.
+        sqlx::query("ANALYZE evicted_txids")
             .execute(&mut *db_tx)
             .await?;
+        Self::remove_evicted_transactions(&mut db_tx).await?;
 
         sqlx::query("DELETE FROM blocks WHERE height >= $1")
             .bind(fork_height as i64)
@@ -1842,6 +1826,108 @@ impl PostgresWriter {
 
         db_tx.commit().await?;
         Ok(orphan_count)
+    }
+
+    /// Remove every transaction listed in the `evicted_txids` temp table, with
+    /// its movements, flows, inputs and outputs, and take it out of the
+    /// address summaries. Shared by the reorg rollback and the historical
+    /// eviction. The caller archives first, holds [`Self::BLOCK_WRITE_LOCK`]
+    /// and deletes the block rows afterwards. Returns the touched addresses.
+    ///
+    /// Every step reads by indexed txid. `transaction_outputs.spent_txid` has
+    /// no general index: filtering on it scans the whole table, which held
+    /// the writer for about a minute on every mainnet reorg.
+    async fn remove_evicted_transactions(
+        db_tx: &mut sqlx::Transaction<'_, Postgres>,
+    ) -> Result<i64, sqlx::Error> {
+        // Each touched address loses exactly the removed movement rows. All
+        // rows of a removed transaction go, so its distinct count is exact.
+        // Applying these deltas keeps the cost per block independent of an
+        // address's history (a funding-stream address has millions of rows).
+        sqlx::query(
+            r#"CREATE TEMP TABLE evicted_address_deltas ON COMMIT DROP AS
+               SELECT address,
+                      SUM(value_out) AS received, SUM(value_in) AS sent,
+                      COUNT(DISTINCT txid) AS transactions,
+                      MIN(block_time) AS earliest, MAX(block_time) AS latest
+               FROM address_transactions
+               WHERE txid IN (SELECT txid FROM evicted_txids)
+               GROUP BY address"#,
+        )
+        .execute(&mut **db_tx)
+        .await?;
+        sqlx::query("ANALYZE evicted_address_deltas")
+            .execute(&mut **db_tx)
+            .await?;
+        let touched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evicted_address_deltas")
+            .fetch_one(&mut **db_tx)
+            .await?;
+
+        // Outputs elsewhere must no longer point at a removed spender. Found
+        // through the removed inputs (indexed), not by scanning spent_txid.
+        // Writing the replacement blocks marks the ones that are spent again.
+        sqlx::query(
+            r#"UPDATE transaction_outputs output
+               SET spent = FALSE, spent_txid = NULL, spent_at = NULL
+               FROM transaction_inputs input
+               WHERE input.txid IN (SELECT txid FROM evicted_txids)
+                 AND output.txid = input.prev_txid
+                 AND output.vout_index = input.prev_vout
+                 AND output.spent_txid = input.txid"#,
+        )
+        .execute(&mut **db_tx)
+        .await?;
+        for statement in [
+            "DELETE FROM address_transactions WHERE txid IN (SELECT txid FROM evicted_txids)",
+            "DELETE FROM shielded_flows WHERE txid IN (SELECT txid FROM evicted_txids)",
+            "DELETE FROM transaction_inputs WHERE txid IN (SELECT txid FROM evicted_txids)",
+            "DELETE FROM transaction_outputs WHERE txid IN (SELECT txid FROM evicted_txids)",
+            "DELETE FROM transactions WHERE txid IN (SELECT txid FROM evicted_txids)",
+        ] {
+            sqlx::query(statement).execute(&mut **db_tx).await?;
+        }
+        // first_seen/last_seen are recomputed only when a removed row held
+        // the boundary; the subqueries run for those addresses alone. A tip
+        // rollback always removes the newest row of the funding-stream
+        // addresses, so last_seen reads only their recent rows.
+        sqlx::query(
+            r#"UPDATE addresses summary
+               SET balance = summary.balance - (delta.received - delta.sent),
+                   total_received = summary.total_received - delta.received,
+                   total_sent = summary.total_sent - delta.sent,
+                   tx_count = summary.tx_count - delta.transactions,
+                   first_seen = CASE WHEN delta.earliest <= summary.first_seen
+                       THEN (SELECT MIN(at.block_time) FROM address_transactions at
+                             WHERE at.address = summary.address)
+                       ELSE summary.first_seen END,
+                   last_seen = CASE WHEN delta.latest >= summary.last_seen
+                       THEN (SELECT MAX(at.block_time) FROM address_transactions at
+                             WHERE at.address = summary.address
+                               AND at.block_height > (
+                                   SELECT MAX(latest.block_height)
+                                   FROM address_transactions latest
+                                   WHERE latest.address = summary.address
+                               ) - $1)
+                       ELSE summary.last_seen END,
+                   updated_at = NOW()
+               FROM evicted_address_deltas delta
+               WHERE summary.address = delta.address"#,
+        )
+        .bind(LAST_SEEN_WINDOW_BLOCKS)
+        .execute(&mut **db_tx)
+        .await?;
+        sqlx::query(
+            r#"DELETE FROM addresses a
+               USING evicted_address_deltas delta
+               WHERE a.address = delta.address
+                 AND NOT EXISTS (
+                     SELECT 1 FROM address_transactions at
+                     WHERE at.address = a.address
+                 )"#,
+        )
+        .execute(&mut **db_tx)
+        .await?;
+        Ok(touched)
     }
 
     /// Remove one historical block that is not on the node's chain, so the
@@ -1881,18 +1967,18 @@ impl PostgresWriter {
             )));
         }
 
-        sqlx::query("CREATE TEMP TABLE stale_evicted_txids (txid text PRIMARY KEY) ON COMMIT DROP")
+        sqlx::query("CREATE TEMP TABLE evicted_txids (txid text PRIMARY KEY) ON COMMIT DROP")
             .execute(&mut *db_tx)
             .await?;
         let own: u64 = sqlx::query(
-            "INSERT INTO stale_evicted_txids SELECT txid FROM transactions WHERE block_height = $1",
+            "INSERT INTO evicted_txids SELECT txid FROM transactions WHERE block_height = $1",
         )
         .bind(height as i64)
         .execute(&mut *db_tx)
         .await?
         .rows_affected();
         let moved: u64 = sqlx::query(
-            r#"INSERT INTO stale_evicted_txids
+            r#"INSERT INTO evicted_txids
                SELECT txid FROM transactions
                WHERE txid = ANY($1) AND block_height <> $2
                ON CONFLICT DO NOTHING"#,
@@ -1902,7 +1988,7 @@ impl PostgresWriter {
         .execute(&mut *db_tx)
         .await?
         .rows_affected();
-        sqlx::query("ANALYZE stale_evicted_txids")
+        sqlx::query("ANALYZE evicted_txids")
             .execute(&mut *db_tx)
             .await?;
 
@@ -1982,90 +2068,11 @@ impl PostgresWriter {
             .await?;
         }
 
-        // Each touched address loses exactly the removed movement rows. All
-        // rows of a removed transaction go, so its distinct count is exact.
-        // Applying these deltas keeps the cost per block independent of an
-        // address's history (a funding-stream address has millions of rows).
-        sqlx::query(
-            r#"CREATE TEMP TABLE stale_address_deltas ON COMMIT DROP AS
-               SELECT address,
-                      SUM(value_out) AS received, SUM(value_in) AS sent,
-                      COUNT(DISTINCT txid) AS transactions,
-                      MIN(block_time) AS earliest, MAX(block_time) AS latest
-               FROM address_transactions
-               WHERE txid IN (SELECT txid FROM stale_evicted_txids)
-               GROUP BY address"#,
-        )
-        .execute(&mut *db_tx)
-        .await?;
-        sqlx::query("ANALYZE stale_address_deltas")
-            .execute(&mut *db_tx)
-            .await?;
-        let touched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stale_address_deltas")
-            .fetch_one(&mut *db_tx)
-            .await?;
-
-        // Outputs elsewhere must no longer point at a removed spender. Found
-        // through the removed inputs (indexed), not by scanning spent_txid.
-        // The caller re-marks them once the replacement block is written.
-        sqlx::query(
-            r#"UPDATE transaction_outputs output
-               SET spent = FALSE, spent_txid = NULL, spent_at = NULL
-               FROM transaction_inputs input
-               WHERE input.txid IN (SELECT txid FROM stale_evicted_txids)
-                 AND output.txid = input.prev_txid
-                 AND output.vout_index = input.prev_vout
-                 AND output.spent_txid = input.txid"#,
-        )
-        .execute(&mut *db_tx)
-        .await?;
-        for statement in [
-            "DELETE FROM address_transactions WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
-            "DELETE FROM shielded_flows WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
-            "DELETE FROM transaction_inputs WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
-            "DELETE FROM transaction_outputs WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
-            "DELETE FROM transactions WHERE txid IN (SELECT txid FROM stale_evicted_txids)",
-        ] {
-            sqlx::query(statement).execute(&mut *db_tx).await?;
-        }
+        let touched = Self::remove_evicted_transactions(&mut db_tx).await?;
         sqlx::query("DELETE FROM blocks WHERE height = $1")
             .bind(height as i64)
             .execute(&mut *db_tx)
             .await?;
-
-        // first_seen/last_seen are recomputed only when a removed row held
-        // the boundary; the subquery runs for those addresses alone.
-        sqlx::query(
-            r#"UPDATE addresses summary
-               SET balance = summary.balance - (delta.received - delta.sent),
-                   total_received = summary.total_received - delta.received,
-                   total_sent = summary.total_sent - delta.sent,
-                   tx_count = summary.tx_count - delta.transactions,
-                   first_seen = CASE WHEN delta.earliest <= summary.first_seen
-                       THEN (SELECT MIN(at.block_time) FROM address_transactions at
-                             WHERE at.address = summary.address)
-                       ELSE summary.first_seen END,
-                   last_seen = CASE WHEN delta.latest >= summary.last_seen
-                       THEN (SELECT MAX(at.block_time) FROM address_transactions at
-                             WHERE at.address = summary.address)
-                       ELSE summary.last_seen END,
-                   updated_at = NOW()
-               FROM stale_address_deltas delta
-               WHERE summary.address = delta.address"#,
-        )
-        .execute(&mut *db_tx)
-        .await?;
-        sqlx::query(
-            r#"DELETE FROM addresses a
-               USING stale_address_deltas delta
-               WHERE a.address = delta.address
-                 AND NOT EXISTS (
-                     SELECT 1 FROM address_transactions at
-                     WHERE at.address = a.address
-                 )"#,
-        )
-        .execute(&mut *db_tx)
-        .await?;
 
         db_tx.commit().await?;
         Ok(StaleBlockEviction {

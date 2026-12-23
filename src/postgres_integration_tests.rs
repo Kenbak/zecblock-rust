@@ -2083,3 +2083,521 @@ async fn integrity_audit_detects_doubled_summary_and_range_repair_fixes_it() {
 
     cleanup(&pool, from, to, &[&owner]).await;
 }
+
+// ---------------------------------------------------------------------------
+// Reorg rollback cost and live branch switches.
+// ---------------------------------------------------------------------------
+
+/// Every row the rollback may touch in a height range, without write times.
+async fn chain_state(pool: &PgPool, addresses: &[String], txids: &[String]) -> Vec<String> {
+    let mut state = Vec::new();
+    for sql in [
+        "SELECT (to_jsonb(a) - 'updated_at')::text FROM addresses a WHERE address = ANY($1) ORDER BY address",
+        "SELECT to_jsonb(at)::text FROM address_transactions at WHERE address = ANY($1) ORDER BY address, block_height, txid",
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(sql)
+            .bind(addresses)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        state.extend(rows);
+    }
+    for sql in [
+        "SELECT (to_jsonb(o) - 'created_at')::text FROM transaction_outputs o WHERE txid = ANY($1) ORDER BY txid, vout_index",
+        "SELECT (to_jsonb(i) - 'created_at')::text FROM transaction_inputs i WHERE txid = ANY($1) ORDER BY txid, vout_index",
+        "SELECT (to_jsonb(t) - 'created_at')::text FROM transactions t WHERE txid = ANY($1) ORDER BY txid",
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(sql)
+            .bind(txids)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        state.extend(rows);
+    }
+    state
+}
+
+/// A rollback restores exactly the state before the orphaned blocks: spent
+/// flags of surviving outputs, balances, counts, first/last seen and the
+/// absence of addresses that only the fork used. The fork stays readable in
+/// the archive with every transaction, input and output.
+#[tokio::test]
+async fn rollback_restores_the_exact_state_and_archives_the_whole_fork() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (97_000_000u32, 97_000_003u32);
+    let address = |tag: &str| format!("tTESTexact{tag:0>25}");
+    let (miner, fund, user, fork_only) = (
+        address("miner"),
+        address("fund"),
+        address("user"),
+        address("fork"),
+    );
+    let addresses = vec![miner.clone(), fund.clone(), user.clone(), fork_only.clone()];
+    let names: Vec<&str> = addresses.iter().map(String::as_str).collect();
+    let txid = |tag: &str| format!("97e{tag:0<61}");
+    let hash = |height: u32| format!("97e{height:0>61}");
+    let txids: Vec<String> = ["a0", "a1", "b1", "a2", "b2", "a3", "b3"]
+        .iter()
+        .map(|tag| txid(tag))
+        .collect();
+    let hashes: Vec<String> = (from..=to).map(hash).collect();
+    let clear = || async {
+        clear_stale_archives(&pool, &txids, &hashes).await;
+        cleanup(&pool, from, to, &names).await;
+        for sql in [
+            "DELETE FROM transaction_outputs WHERE txid = ANY($1)",
+            "DELETE FROM transaction_inputs WHERE txid = ANY($1)",
+        ] {
+            sqlx::query(sql).bind(&txids).execute(&pool).await.unwrap();
+        }
+    };
+    clear().await;
+
+    let reward = |tag: &str, h: u32| {
+        coinbase_to(
+            txid(tag),
+            h,
+            &hash(h),
+            vec![(miner.clone(), 50), (fund.clone(), 5)],
+        )
+    };
+    // Header times are not ordered by height: the survivor's newest time is in
+    // the lower block.
+    let blocks = [
+        (from, 1_700_000_900u64, vec![reward("a0", from)]),
+        (
+            from + 1,
+            1_700_000_800,
+            vec![
+                reward("a1", from + 1),
+                // A surviving spend, whose flag must stay.
+                heavy_tx(
+                    txid("b1"),
+                    from + 1,
+                    &hash(from + 1),
+                    vec![(txid("a0"), 1, fund.clone(), 5)],
+                    vec![(user.clone(), 4)],
+                ),
+            ],
+        ),
+        (
+            from + 2,
+            1_700_001_000,
+            vec![
+                reward("a2", from + 2),
+                // Orphaned spends of surviving outputs.
+                heavy_tx(
+                    txid("b2"),
+                    from + 2,
+                    &hash(from + 2),
+                    vec![
+                        (txid("a0"), 0, miner.clone(), 50),
+                        (txid("b1"), 0, user.clone(), 4),
+                    ],
+                    vec![(fork_only.clone(), 53)],
+                ),
+            ],
+        ),
+        (
+            from + 3,
+            1_700_001_100,
+            vec![
+                reward("a3", from + 3),
+                // An orphaned spend of an output from the fork itself.
+                heavy_tx(
+                    txid("b3"),
+                    from + 3,
+                    &hash(from + 3),
+                    vec![(txid("b2"), 0, fork_only.clone(), 53)],
+                    vec![(user.clone(), 52)],
+                ),
+            ],
+        ),
+    ];
+    let index = |range: std::ops::Range<usize>| {
+        let (w, blocks) = (&w, &blocks);
+        async move {
+            for (height, time, txs) in &blocks[range] {
+                let block = format!("97e{height:0>61}");
+                w.batch_insert_with_header_and_flows(
+                    *height,
+                    &block,
+                    *time,
+                    txs,
+                    &[],
+                    &header(*time),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    };
+
+    index(0..2).await;
+    let before = chain_state(&pool, &addresses, &txids).await;
+    index(2..4).await;
+    let with_fork = chain_state(&pool, &addresses, &txids).await;
+    assert_ne!(before, with_fork);
+
+    let raw: Vec<(String, String)> = (from + 2..=to).map(|h| (hash(h), "aabb".into())).collect();
+    let rolled_back = w
+        .rollback_from_height_with_raw(from + 2, "exact state", &raw)
+        .await
+        .unwrap();
+    assert_eq!(rolled_back, 2);
+    assert_eq!(chain_state(&pool, &addresses, &txids).await, before);
+
+    // The archive alone describes the fork: blocks with raw bytes and
+    // metadata, and every transaction with its inputs and outputs.
+    let complete: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM orphaned_blocks WHERE height BETWEEN $1 AND $2 AND raw_hex = 'aabb' AND block_metadata IS NOT NULL",
+    )
+    .bind(i64::from(from))
+    .bind(i64::from(to))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(complete, 2);
+    let archived: Vec<(String, i64, i64)> = sqlx::query_as(
+        r#"SELECT t.txid,
+                  (SELECT COUNT(*) FROM orphaned_transaction_inputs i
+                   WHERE i.txid = t.txid AND i.block_hash = t.block_hash
+                     AND i.prev_txid IS NOT NULL AND i.address IS NOT NULL AND i.value IS NOT NULL),
+                  (SELECT COUNT(*) FROM orphaned_transaction_outputs o
+                   WHERE o.txid = t.txid AND o.block_hash = t.block_hash
+                     AND o.address IS NOT NULL AND o.value IS NOT NULL)
+           FROM orphaned_transactions t WHERE t.block_hash = ANY($1) ORDER BY t.txid"#,
+    )
+    .bind(&hashes)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        archived,
+        vec![
+            (txid("a2"), 0, 2),
+            (txid("a3"), 0, 2),
+            (txid("b2"), 2, 1),
+            (txid("b3"), 1, 1),
+        ]
+    );
+
+    // Transactions mined again after the reorg end in the same state.
+    index(2..4).await;
+    assert_eq!(chain_state(&pool, &addresses, &txids).await, with_fork);
+    clear().await;
+}
+
+/// The live write refuses a block whose parent is not the stored block below
+/// it and writes nothing; other writers keep their behavior.
+#[tokio::test]
+async fn live_write_refuses_a_block_on_another_branch() {
+    use crate::db::postgres::LiveBlockWrite;
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (97_000_100u32, 97_000_101u32);
+    let miner = "tTESTparentminer000000000000000000";
+    cleanup(&pool, from, to, &[miner]).await;
+    let hash = |tag: &str| format!("97f{tag:0>61}");
+    let on = |parent: &str| ParsedBlockHeader {
+        previous_block_hash: parent.to_string(),
+        ..header(1_700_000_000)
+    };
+    let tx = |tag: &str, h: u32| coinbase_tx(&hash(tag), h, &hash(tag), miner, 50);
+
+    // Nothing is stored below the first block, so its parent is not checked.
+    let first = w
+        .insert_live_block(from, &hash("a"), 1, &[tx("a", from)], &[], &on(&hash("0")))
+        .await
+        .unwrap();
+    assert!(matches!(first, LiveBlockWrite::Written(_)));
+
+    let refused = w
+        .insert_live_block(to, &hash("b"), 1, &[tx("b", to)], &[], &on(&hash("other")))
+        .await
+        .unwrap();
+    match refused {
+        LiveBlockWrite::ParentMismatch { stored_parent } => assert_eq!(stored_parent, hash("a")),
+        other => panic!("expected a parent mismatch, got {other:?}"),
+    }
+    let written: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM blocks WHERE height = $1) + (SELECT COUNT(*) FROM transactions WHERE block_height = $1)",
+    )
+    .bind(i64::from(to))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(written, 0);
+    assert_eq!(address_row(&pool, miner).await, Some((50, 50, 0, 1)));
+
+    let accepted = w
+        .insert_live_block(to, &hash("b"), 1, &[tx("b", to)], &[], &on(&hash("a")))
+        .await
+        .unwrap();
+    assert!(matches!(accepted, LiveBlockWrite::Written(_)));
+    cleanup(&pool, from, to, &[miner]).await;
+}
+
+/// A block that deserializes with this parent and height. `branch` makes the
+/// header and the coinbase different on each branch.
+fn chain_block(template: &[u8], parent: &str, height: u32, branch: u8) -> (String, Vec<u8>) {
+    use zakura_chain::serialization::ZcashDeserialize;
+    let mut raw = template.to_vec();
+    let mut parent = hex::decode(parent).unwrap();
+    parent.reverse();
+    raw[4..36].copy_from_slice(&parent);
+    // The block hash covers the header only, so the nonce carries the branch.
+    raw[108] = branch;
+    // Coinbase script `<push 3><height><nonce>` becomes `<push 4><height><branch>`.
+    let script = [5u8, 3, 0x80, 0x65, 0x06, 0];
+    let at = raw
+        .windows(script.len())
+        .position(|window| window == script)
+        .expect("fixture coinbase script");
+    let mut replacement = vec![6u8, 4];
+    replacement.extend_from_slice(&height.to_le_bytes());
+    replacement.push(branch);
+    raw.splice(at..at + script.len(), replacement);
+    let block = zakura_chain::block::Block::zcash_deserialize(&mut &raw[..]).unwrap();
+    assert_eq!(block.coinbase_height().unwrap().0, height);
+    (block.hash().to_string(), raw)
+}
+
+struct SwitchingNode {
+    base: u32,
+    /// Canonical hashes from `base` before and after the switch.
+    branches: [Vec<String>; 2],
+    raw: std::collections::HashMap<String, Vec<u8>>,
+    /// Asking for this height's hash moves the node to the second branch.
+    switch_at: u32,
+    switched: std::sync::atomic::AtomicBool,
+}
+
+impl SwitchingNode {
+    fn answer(&self, method: &str, params: &serde_json::Value) -> Option<serde_json::Value> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if method == "getblockhash" && params[0] == self.switch_at {
+            self.switched.store(true, SeqCst);
+        }
+        let chain = &self.branches[usize::from(self.switched.load(SeqCst))];
+        match method {
+            "getblockcount" => Some(serde_json::json!(self.base as usize + chain.len() - 1)),
+            "getblockhash" => {
+                let index = params[0].as_u64()?.checked_sub(u64::from(self.base))?;
+                chain
+                    .get(index as usize)
+                    .map(|hash| serde_json::json!(hash))
+            }
+            "getblock" => {
+                let hash = params[0].as_str()?;
+                let raw = self.raw.get(hash)?;
+                Some(if params[1] == 0 {
+                    serde_json::json!(hex::encode(raw))
+                } else {
+                    serde_json::json!({"hash": hash, "time": 1, "difficulty": 1.0, "tx": []})
+                })
+            }
+            _ => None,
+        }
+    }
+
+    async fn serve(self: std::sync::Arc<Self>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let node = self.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let body: serde_json::Value = loop {
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                        let end = request.windows(4).position(|window| window == b"\r\n\r\n");
+                        if let Some(body) =
+                            end.and_then(|end| serde_json::from_slice(&request[end + 4..]).ok())
+                        {
+                            break body;
+                        }
+                    };
+                    let reply = match node.answer(body["method"].as_str().unwrap(), &body["params"]) {
+                        Some(result) => serde_json::json!({"result": result, "error": null}),
+                        None => serde_json::json!({"result": null, "error": {"code": -8, "message": "unavailable"}}),
+                    }
+                    .to_string();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                                reply.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        url
+    }
+}
+
+/// The node changes branch while the live loop is catching up: two blocks of
+/// the old branch are stored when the next hash comes from the new one. The
+/// loop must end on the new branch only, archive the old one and not report a
+/// failure.
+#[tokio::test]
+async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
+    let _serial = ROLLBACK_TESTS.lock().await;
+    const POLL_SECS: u64 = 3;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let base = 97_000_201u32;
+    let fixtures: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../tests/fixtures/parser-blocks.json")).unwrap();
+    let template = fixtures
+        .iter()
+        .find(|block| block["network"] == "mainnet" && block["height"] == 419_200)
+        .map(|block| hex::decode(block["hex"].as_str().unwrap()).unwrap())
+        .unwrap();
+
+    let mut raw = std::collections::HashMap::new();
+    let (base_hash, base_raw) = chain_block(&template, &"00".repeat(32), base, 0);
+    raw.insert(base_hash.clone(), base_raw);
+    let mut branch = |id: u8, length: u32| {
+        let mut hashes = vec![base_hash.clone()];
+        for height in base + 1..=base + length {
+            let (hash, bytes) = chain_block(&template, hashes.last().unwrap(), height, id);
+            raw.insert(hash.clone(), bytes);
+            hashes.push(hash);
+        }
+        hashes
+    };
+    let (old, new) = (branch(1, 4), branch(2, 5));
+    assert_ne!(old[1], new[1], "the branches must differ");
+    let tip = base + 5;
+    let clear = || async {
+        let hashes: Vec<String> = old.iter().chain(&new).cloned().collect();
+        clear_stale_archives(&pool, &[], &hashes).await;
+        for sql in [
+            "DELETE FROM transaction_outputs WHERE txid IN (SELECT txid FROM transactions WHERE block_height BETWEEN $1 AND $2)",
+            "DELETE FROM transaction_inputs WHERE txid IN (SELECT txid FROM transactions WHERE block_height BETWEEN $1 AND $2)",
+        ] {
+            sqlx::query(sql)
+                .bind(i64::from(base))
+                .bind(i64::from(tip))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let touched: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT address FROM address_transactions WHERE block_height BETWEEN $1 AND $2",
+        )
+        .bind(base as i32)
+        .bind(tip as i32)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let touched: Vec<&str> = touched.iter().map(String::as_str).collect();
+        cleanup(&pool, base, tip, &touched).await;
+        sqlx::query(
+            "DELETE FROM indexer_state WHERE key = 'last_indexed_height' OR key LIKE '%fail%'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    clear().await;
+
+    w.batch_insert_with_header_and_flows(base, &base_hash, 1, &[], &[], &header(1))
+        .await
+        .unwrap();
+    w.update_checkpoint("last_indexed_height", &base.to_string())
+        .await
+        .unwrap();
+    let node = std::sync::Arc::new(SwitchingNode {
+        base,
+        branches: [old.clone(), new.clone()],
+        raw,
+        switch_at: base + 3,
+        switched: false.into(),
+    });
+    let rpc = crate::db::ZebraRpc::for_url(&node.serve().await).unwrap();
+    let scratch = std::env::temp_dir().join(format!("zecblock-switch-{}", std::process::id()));
+    let config = crate::config::Config {
+        zebra_state_path: scratch.join("no-state"),
+        database_url: std::env::var("DATABASE_URL").unwrap(),
+        batch_size: 100,
+        network: crate::config::Network::Mainnet,
+        max_open_files: 64,
+        zebra_grpc_url: None,
+        live_poll_interval_secs: POLL_SECS,
+        max_reorg_depth: 100,
+        grpc_payload_cache_blocks: 1,
+        grpc_payload_cache_bytes: 1_000_000,
+        grpc_payload_wait_ms: 10,
+        enable_full_block_grpc: false,
+        block_spool_path: scratch.join("spool"),
+        live_pipeline_capacity: 4,
+        orphan_capture_path: None,
+        block_source: crate::config::BlockSourceKind::Rpc,
+        rpc_concurrency: 1,
+    };
+    let indexer = crate::indexer::Indexer::new(config).await.unwrap();
+    let started = std::time::Instant::now();
+    let live = tokio::spawn(async move { indexer.live_with_rpc(rpc).await });
+    while w.get_checkpoint().await.unwrap() != Some(tip) {
+        assert!(!live.is_finished(), "live loop stopped");
+        assert!(
+            started.elapsed().as_secs() < 30,
+            "never reached the new tip"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let elapsed = started.elapsed();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    live.abort();
+    let _ = live.await;
+
+    assert!(
+        elapsed.as_secs_f64() < POLL_SECS as f64 * 1.9,
+        "the reorg check waited for another poll: {elapsed:?}"
+    );
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT hash FROM blocks WHERE height BETWEEN $1 AND $2 ORDER BY height",
+    )
+    .bind(i64::from(base))
+    .bind(i64::from(tip))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, new);
+    let orphaned: Vec<(String, bool)> = sqlx::query_as(
+        r#"SELECT b.hash, b.raw_hex IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM orphaned_transactions t WHERE t.block_hash = b.hash)
+           FROM orphaned_blocks b WHERE b.height BETWEEN $1 AND $2 ORDER BY b.height"#,
+    )
+    .bind(i64::from(base))
+    .bind(i64::from(tip))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        orphaned,
+        vec![(old[1].clone(), true), (old[2].clone(), true)]
+    );
+    assert_eq!(
+        w.get_state("last_failed_height").await.unwrap(),
+        None,
+        "a branch switch is not an indexing failure"
+    );
+
+    clear().await;
+    let _ = std::fs::remove_dir_all(&scratch);
+}
