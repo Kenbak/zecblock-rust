@@ -2374,6 +2374,8 @@ struct SwitchingNode {
     /// The request (method, first parameter) that moves the node to the next chain.
     switches: Vec<(&'static str, serde_json::Value)>,
     current: std::sync::Mutex<usize>,
+    /// Once the last chain is adopted, this height's hash is unavailable once.
+    fail_once: std::sync::Mutex<Option<u32>>,
 }
 
 impl SwitchingNode {
@@ -2382,6 +2384,13 @@ impl SwitchingNode {
         if let Some((at, value)) = self.switches.get(*current) {
             if method == *at && params[0] == *value {
                 *current += 1;
+            }
+        }
+        if *current == self.switches.len() && method == "getblockhash" {
+            let mut fail = self.fail_once.lock().unwrap();
+            if fail.is_some_and(|height| params[0] == height) {
+                *fail = None;
+                return None;
             }
         }
         let chain = &self.chains[*current];
@@ -2456,7 +2465,7 @@ impl SwitchingNode {
 /// failure.
 #[tokio::test]
 async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
-    live_branch_switch(97_000_201, false).await;
+    live_branch_switch(97_000_201, false, None).await;
 }
 
 /// The node then returns to the first branch while the second is being
@@ -2464,10 +2473,18 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
 /// orphaned; only the block written from the second one is.
 #[tokio::test]
 async fn live_loop_recovers_when_the_node_switches_back() {
-    live_branch_switch(97_000_301, true).await;
+    live_branch_switch(97_000_301, true, None).await;
 }
 
-async fn live_branch_switch(base: u32, switch_back: bool) {
+/// As above, but the node fails once while the first branch is restored, so
+/// the replacement finishes in a later batch. That batch sees no reorg and
+/// must still clear the blocks it restores from the archive.
+#[tokio::test]
+async fn live_loop_links_orphans_after_an_interrupted_replacement() {
+    live_branch_switch(97_000_401, true, Some(97_000_404)).await;
+}
+
+async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>) {
     let _serial = ROLLBACK_TESTS.lock().await;
     const POLL_SECS: u64 = 3;
     let pool = test_pool().await;
@@ -2492,9 +2509,10 @@ async fn live_branch_switch(base: u32, switch_back: bool) {
         }
         hashes
     };
-    let (old, new) = (branch(1, 4), branch(2, 5));
+    // The interrupted case needs three orphans to stop between two of them.
+    let (old, new) = (branch(1, 6), branch(2, 7));
     assert_ne!(old[1], new[1], "the branches must differ");
-    let tip = base + 5;
+    let tip = base + 7;
     let clear = || async {
         let hashes: Vec<String> = old.iter().chain(&new).cloned().collect();
         clear_stale_archives(&pool, &[], &hashes).await;
@@ -2534,20 +2552,25 @@ async fn live_branch_switch(base: u32, switch_back: bool) {
     w.update_checkpoint("last_indexed_height", &base.to_string())
         .await
         .unwrap();
-    let mut switches = vec![("getblockhash", serde_json::json!(base + 3))];
+    let mut switches = vec![("getblockhash", serde_json::json!(base + 4))];
     let (canonical, orphans) = if switch_back {
         switches.push(("getblock", serde_json::json!(new[1])));
+        if fail_once.is_some() {
+            // Same chain again: arms the failure once the restore has begun.
+            switches.push(("getblock", serde_json::json!(old[1])));
+        }
         (&old, vec![(new[1].clone(), true)])
     } else {
-        (&new, vec![(old[1].clone(), true), (old[2].clone(), true)])
+        (&new, (1..=3).map(|i| (old[i].clone(), true)).collect())
     };
     let end = base + canonical.len() as u32 - 1;
     let node = std::sync::Arc::new(SwitchingNode {
         base,
-        chains: vec![old.clone(), new.clone(), old.clone()],
+        chains: vec![old.clone(), new.clone(), old.clone(), old.clone()],
         raw,
         switches,
         current: 0.into(),
+        fail_once: fail_once.into(),
     });
     let rpc = crate::db::ZebraRpc::for_url(&node.serve().await).unwrap();
     let scratch = std::env::temp_dir().join(format!("zecblock-switch-{}", std::process::id()));
@@ -2574,11 +2597,13 @@ async fn live_branch_switch(base: u32, switch_back: bool) {
     let started = std::time::Instant::now();
     let live = tokio::spawn(async move { indexer.live_with_rpc(rpc).await });
     while w.get_checkpoint().await.unwrap() != Some(end) {
-        assert_eq!(
-            w.get_state("last_failed_height").await.unwrap(),
-            None,
-            "a branch switch is not an indexing failure"
-        );
+        if fail_once.is_none() {
+            assert_eq!(
+                w.get_state("last_failed_height").await.unwrap(),
+                None,
+                "a branch switch is not an indexing failure"
+            );
+        }
         assert!(!live.is_finished(), "live loop stopped");
         assert!(
             started.elapsed().as_secs() < 30,
@@ -2592,7 +2617,8 @@ async fn live_branch_switch(base: u32, switch_back: bool) {
     let _ = live.await;
 
     // The first recheck is immediate; a second switch in a row waits for a poll.
-    let polls = if switch_back { 2.9 } else { 1.9 };
+    // So does a failed fetch.
+    let polls = 1.9 + f64::from(u8::from(switch_back)) + f64::from(u8::from(fail_once.is_some()));
     assert!(
         elapsed.as_secs_f64() < POLL_SECS as f64 * polls,
         "the reorg check waited for another poll: {elapsed:?}"

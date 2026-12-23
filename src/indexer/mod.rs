@@ -1106,6 +1106,10 @@ impl Indexer {
         // waiting for the next tip. Consecutive mismatches fall back to the
         // normal trigger, so a node that keeps switching cannot cause a spin.
         let mut recheck_now = false;
+        // Lowest and highest rolled-back height whose archive entries still have
+        // to be linked to the canonical chain. Kept across batches, because a
+        // replacement can stop partway and resume without another reorg.
+        let mut unlinked_orphans: Option<(u32, u32)> = None;
         loop {
             let rechecking = std::mem::take(&mut recheck_now);
             // Wait for trigger: gRPC tip notification OR configured polling timeout
@@ -1168,14 +1172,16 @@ impl Indexer {
                 .await?;
 
             // Check for reorgs before indexing new blocks
-            let mut reorg_fork_height: Option<u32> = None;
             if last_indexed > 0 {
                 match self
                     .detect_and_handle_reorg(&rpc, last_indexed, rpc_tip)
                     .await
                 {
                     Ok(Some(new_checkpoint)) => {
-                        reorg_fork_height = Some(new_checkpoint + 1);
+                        let (low, high) =
+                            unlinked_orphans.unwrap_or((new_checkpoint + 1, last_indexed));
+                        unlinked_orphans =
+                            Some((low.min(new_checkpoint + 1), high.max(last_indexed)));
                         println!(
                             "   🔄 Reorg handled, resuming from height {}",
                             new_checkpoint + 1
@@ -1338,13 +1344,15 @@ impl Indexer {
                     println!("   ✅ Synced to block {}", last_success);
 
                     // After re-indexing post-reorg, backfill canonical hashes and clean false orphans
-                    if let Some(fork_h) = reorg_fork_height {
-                        if let Err(e) = self
+                    if let Some((low, high)) = unlinked_orphans {
+                        match self
                             .postgres
-                            .finalize_orphans_after_reindex(fork_h, last_success)
+                            .finalize_orphans_after_reindex(low, last_success)
                             .await
                         {
-                            println!("   ⚠️ Orphan finalization error: {}", e);
+                            Ok(()) if last_success >= high => unlinked_orphans = None,
+                            Ok(()) => {}
+                            Err(e) => println!("   ⚠️ Orphan finalization error: {}", e),
                         }
                     }
                 }
