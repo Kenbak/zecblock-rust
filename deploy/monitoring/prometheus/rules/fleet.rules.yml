@@ -722,6 +722,16 @@ groups:
           summary: "The {{ $labels.name }} check on this server is failing."
           impact: "The site still works, but a safety net (backups or replication) is not doing its job."
           action: "Look at it today: journalctl -u check-ops-health -n 50 shows the reason."
+      - alert: ScheduledJobsFailing
+        # check-ops-health.sh reports a job only after three hours of failures.
+        expr: zecblock_ops_check_ok{check="jobs"} == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          title: "Scheduled job keeps failing"
+          summary: "At least one scheduled job on this server has been failing for three hours or more."
+          impact: "Part of the website or API may show old data."
+          action: "Find the job with systemctl --failed, then read its log: journalctl -u NAME -n 50. If it is cipherscan-analytics-freshness, its log names the stale jobs."
       - alert: NearKeyExpiringSoon
         # Written by check-ops-health.sh on the primary. Its own Telegram reminder
         # is off since alerts moved here (OPS_HEALTH_TELEGRAM_ALERTS=off).
