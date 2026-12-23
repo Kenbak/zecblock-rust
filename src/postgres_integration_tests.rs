@@ -2315,6 +2315,11 @@ async fn live_write_refuses_a_block_on_another_branch() {
         .unwrap();
     assert!(matches!(first, LiveBlockWrite::Written(_)));
 
+    assert_eq!(
+        w.get_checkpoint().await.unwrap(),
+        Some(from),
+        "the position is stored with the block"
+    );
     let refused = w
         .insert_live_block(to, &hash("b"), 1, &[tx("b", to)], &[], &on(&hash("other")))
         .await
@@ -2332,12 +2337,68 @@ async fn live_write_refuses_a_block_on_another_branch() {
     .unwrap();
     assert_eq!(written, 0);
     assert_eq!(address_row(&pool, miner).await, Some((50, 50, 0, 1)));
+    assert_eq!(w.get_checkpoint().await.unwrap(), Some(from));
 
     let accepted = w
         .insert_live_block(to, &hash("b"), 1, &[tx("b", to)], &[], &on(&hash("a")))
         .await
         .unwrap();
     assert!(matches!(accepted, LiveBlockWrite::Written(_)));
+    assert_eq!(w.get_checkpoint().await.unwrap(), Some(to));
+    cleanup(&pool, from, to, &[miner]).await;
+}
+
+/// A different block at the same height is refused and nothing changes; the
+/// same block can be written again. Stored blocks above the position count as
+/// one branch only when they are linked and within the limit.
+#[tokio::test]
+async fn live_write_never_overwrites_a_different_block() {
+    use crate::db::postgres::LiveBlockWrite;
+    let _serial = ROLLBACK_TESTS.lock().await;
+    let pool = test_pool().await;
+    let w = writer().await;
+    let (from, to) = (97_000_120u32, 97_000_124u32);
+    let miner = "tTESTconflictminer00000000000000000";
+    cleanup(&pool, from, to, &[miner]).await;
+    let hash = |tag: &str| format!("97c{tag:0>61}");
+    let on = |parent: &str| ParsedBlockHeader {
+        previous_block_hash: parent.to_string(),
+        ..header(1_700_000_000)
+    };
+    let tx = |tag: &str, h: u32| coinbase_tx(&hash(tag), h, &hash(tag), miner, 50);
+
+    for _ in 0..2 {
+        let written = w
+            .insert_live_block(from, &hash("a"), 1, &[tx("a", from)], &[], &on(&hash("0")))
+            .await
+            .unwrap();
+        assert!(matches!(written, LiveBlockWrite::Written(_)));
+    }
+    let conflict = w
+        .insert_live_block(from, &hash("b"), 1, &[tx("b", from)], &[], &on(&hash("0")))
+        .await
+        .unwrap();
+    match conflict {
+        LiveBlockWrite::HeightConflict { stored_hash } => assert_eq!(stored_hash, hash("a")),
+        other => panic!("expected a height conflict, got {other:?}"),
+    }
+    assert_eq!(address_row(&pool, miner).await, Some((50, 50, 0, 1)));
+
+    for (height, tag, parent) in [(from + 1, "c", "a"), (from + 2, "d", "c")] {
+        w.batch_insert_with_header_and_flows(height, &hash(tag), 1, &[], &[], &on(&hash(parent)))
+            .await
+            .unwrap();
+    }
+    assert_eq!(w.stored_chain_end(from, 3).await.unwrap(), Some(from + 2));
+    assert_eq!(w.stored_chain_end(from, 2).await.unwrap(), None, "too long");
+    w.batch_insert_with_header_and_flows(to, &hash("e"), 1, &[], &[], &on(&hash("d")))
+        .await
+        .unwrap();
+    assert_eq!(w.stored_chain_end(from, 9).await.unwrap(), None, "a gap");
+    w.batch_insert_with_header_and_flows(from + 3, &hash("f"), 1, &[], &[], &on(&hash("d")))
+        .await
+        .unwrap();
+    assert_eq!(w.stored_chain_end(from, 9).await.unwrap(), None, "unlinked");
     cleanup(&pool, from, to, &[miner]).await;
 }
 
@@ -2465,7 +2526,7 @@ impl SwitchingNode {
 /// failure.
 #[tokio::test]
 async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
-    live_branch_switch(97_000_201, false, None).await;
+    live_branch_switch(97_000_201, false, None, 0).await;
 }
 
 /// The node then returns to the first branch while the second is being
@@ -2473,7 +2534,7 @@ async fn live_loop_recovers_from_a_branch_switch_during_catch_up() {
 /// orphaned; only the block written from the second one is.
 #[tokio::test]
 async fn live_loop_recovers_when_the_node_switches_back() {
-    live_branch_switch(97_000_301, true, None).await;
+    live_branch_switch(97_000_301, true, None, 0).await;
 }
 
 /// As above, but the node fails once while the first branch is restored, so
@@ -2481,10 +2542,26 @@ async fn live_loop_recovers_when_the_node_switches_back() {
 /// must still clear the blocks it restores from the archive.
 #[tokio::test]
 async fn live_loop_links_orphans_after_an_interrupted_replacement() {
-    live_branch_switch(97_000_401, true, Some(97_000_404)).await;
+    live_branch_switch(97_000_401, true, Some(97_000_404), 0).await;
 }
 
-async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>) {
+/// Blocks stored above the indexed position by a writer that stopped before
+/// recording them, which then lose to another branch. They must be archived
+/// and rolled back, not overwritten with their transactions left behind.
+#[tokio::test]
+async fn live_loop_rolls_back_blocks_stored_above_its_position() {
+    live_branch_switch(97_000_501, false, None, 1).await;
+    live_branch_switch(97_000_601, false, None, 3).await;
+}
+
+/// `stored_above` old-branch blocks are stored, but not recorded, before the
+/// loop starts on a node that already has the new branch.
+async fn live_branch_switch(
+    base: u32,
+    switch_back: bool,
+    fail_once: Option<u32>,
+    stored_above: usize,
+) {
     let _serial = ROLLBACK_TESTS.lock().await;
     const POLL_SECS: u64 = 3;
     let pool = test_pool().await;
@@ -2553,7 +2630,26 @@ async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>
         .await
         .unwrap();
     let mut switches = vec![("getblockhash", serde_json::json!(base + 4))];
-    let (canonical, orphans) = if switch_back {
+    let mut chains = vec![old.clone(), new.clone(), old.clone(), old.clone()];
+    let payee = "tTESTstoredabove0000000000000000000";
+    let (canonical, orphans) = if stored_above > 0 {
+        for (i, hash) in old.iter().enumerate().take(stored_above + 1).skip(1) {
+            let header = ParsedBlockHeader {
+                previous_block_hash: old[i - 1].clone(),
+                ..header(1)
+            };
+            let height = base + i as u32;
+            let tx = coinbase_tx(hash, height, hash, payee, 50);
+            w.batch_insert_with_header_and_flows(height, hash, 1, &[tx], &[], &header)
+                .await
+                .unwrap();
+        }
+        assert_eq!(w.get_checkpoint().await.unwrap(), Some(base));
+        chains = vec![new.clone()];
+        switches.clear();
+        let orphans = (1..=stored_above).map(|i| (old[i].clone(), true)).collect();
+        (&new, orphans)
+    } else if switch_back {
         switches.push(("getblock", serde_json::json!(new[1])));
         if fail_once.is_some() {
             // Same chain again: arms the failure once the restore has begun.
@@ -2566,7 +2662,7 @@ async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>
     let end = base + canonical.len() as u32 - 1;
     let node = std::sync::Arc::new(SwitchingNode {
         base,
-        chains: vec![old.clone(), new.clone(), old.clone(), old.clone()],
+        chains,
         raw,
         switches,
         current: 0.into(),
@@ -2643,6 +2739,15 @@ async fn live_branch_switch(base: u32, switch_back: bool, fail_once: Option<u32>
     .await
     .unwrap();
     assert_eq!(orphaned, orphans);
+    let left_behind: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM transactions WHERE txid = ANY($1)) + (SELECT COUNT(*) FROM address_transactions WHERE address = $2) + (SELECT COUNT(*) FROM addresses WHERE address = $2)",
+    )
+    .bind(&old)
+    .bind(payee)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left_behind, 0, "orphaned transactions must be removed");
     assert_eq!(
         w.get_state("last_failed_height").await.unwrap(),
         None,
