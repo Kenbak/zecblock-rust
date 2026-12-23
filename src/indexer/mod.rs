@@ -118,8 +118,12 @@ impl Indexer {
         let postgres = PostgresWriter::connect(&config.database_url)
             .await
             .map_err(|e| format!("PostgreSQL error: {}", e))?;
-        let block_spool =
-            BlockSpool::open(config.block_spool_path.clone(), config.max_reorg_depth)?;
+        // One more than the deepest rollback: a block is stored here before the
+        // database accepts it, which must not prune the oldest one needed.
+        let block_spool = BlockSpool::open(
+            config.block_spool_path.clone(),
+            config.max_reorg_depth.saturating_add(1),
+        )?;
 
         Ok(Self {
             config,
