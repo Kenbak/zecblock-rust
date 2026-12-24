@@ -16,6 +16,9 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/ztreamer
 LoadCredential=cookie:/root/.cache/zakura/.cookie
 Environment=GRPC_LISTEN=127.0.0.1:19067
+# After= does not wait for the node to write its new cookie, so check that the
+# copy above works. A failed check starts the service again with a fresh copy.
+ExecStartPre=/usr/local/libexec/ztreamer-wait-for-node http://127.0.0.1:8232 ${CREDENTIALS_DIRECTORY}/cookie
 # Default logging (info) records no addresses, transaction ids or client IPs.
 # Do not raise it: see the wiki, db-architecture-action-plan item 1.
 ExecStart=/usr/local/bin/ztreamerd --remote-rpc http://127.0.0.1:8232 --remote-rpc-cookie ${CREDENTIALS_DIRECTORY}/cookie --index-dir /var/lib/ztreamer/index --grpc-listen ${GRPC_LISTEN} --metrics-listen 127.0.0.1:19999 --max-concurrent-blockrange 64 --pq-compact-support
