@@ -11,7 +11,7 @@ license = "MIT"
 tokio = { version = "~1.54.2", features = ["full"] }
 
 # Database
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "chrono"] }
 rocksdb = "0.22"
 
 # Serialization
