@@ -1,6 +1,6 @@
-# CipherScan Rust Indexer
+# ZecBlock Rust Indexer
 
-High-performance Zcash blockchain indexer written in Rust. Reads directly from Zebra's RocksDB state for maximum speed. Powers [CipherScan](https://cipherscan.app).
+High-performance Zcash blockchain indexer written in Rust. Reads directly from Zebra's RocksDB state for maximum speed. Powers [ZecBlock](https://zecblock.com), formerly CipherScan.
 
 ## Features
 
@@ -24,8 +24,8 @@ High-performance Zcash blockchain indexer written in Rust. Reads directly from Z
 
 ```bash
 # Clone the repository
-git clone https://github.com/Kenbak/cipherscan-rust.git
-cd cipherscan-rust
+git clone https://github.com/Kenbak/zecblock-rust.git
+cd zecblock-rust
 
 # Build release binary
 cargo build --release
@@ -386,7 +386,7 @@ MIT — see [LICENSE](LICENSE) file.
 ## Related Projects
 
 - [Zebra](https://github.com/ZcashFoundation/zebra) - Zcash node implementation
-- [CipherScan Explorer](https://github.com/Kenbak/zcash-explorer) - Frontend and API
+- [ZecBlock](https://github.com/Kenbak/zecblock) - Frontend and API
 
 
 ### Zakura 1.5.0 / NU7 preparation

@@ -7,6 +7,7 @@ mod transactions;
 pub use transactions::TransactionParser;
 
 use crate::config::Config;
+use crate::db::postgres::LiveBlockWrite;
 use crate::db::{BlockSource, BlockSpool, PostgresWriter, SourcedBlock, ZebraState};
 use crate::models::ShieldedFlow;
 use crate::util::unix_timestamp_secs;
@@ -27,6 +28,21 @@ struct LiveBlockOutcome {
     /// be fetched from `z_gettreestate`.
     needs_ironwood_root: bool,
     final_orchard_root: Option<String>,
+}
+
+/// Result of indexing one block at the live tip.
+#[derive(Debug)]
+enum LiveBlockResult {
+    Indexed(LiveBlockOutcome),
+    /// The block does not extend the stored block below it. Nothing was
+    /// written; the chain has to be checked for a reorg first.
+    ParentMismatch {
+        stored_parent: String,
+    },
+    /// Another block is stored at this height. Nothing was written.
+    HeightConflict {
+        stored_hash: String,
+    },
 }
 
 /// What `replace_stale_block` changed at one height.
@@ -102,8 +118,12 @@ impl Indexer {
         let postgres = PostgresWriter::connect(&config.database_url)
             .await
             .map_err(|e| format!("PostgreSQL error: {}", e))?;
-        let block_spool =
-            BlockSpool::open(config.block_spool_path.clone(), config.max_reorg_depth)?;
+        // One more than the deepest rollback: a block is stored here before the
+        // database accepts it, which must not prune the oldest one needed.
+        let block_spool = BlockSpool::open(
+            config.block_spool_path.clone(),
+            config.max_reorg_depth.saturating_add(1),
+        )?;
 
         Ok(Self {
             config,
@@ -341,6 +361,25 @@ impl Indexer {
         );
 
         Ok(Some(fork_height.saturating_sub(1)))
+    }
+
+    /// Move the indexed position over the blocks stored from `height` up, so
+    /// the reorg check can archive and roll them back like any other branch.
+    /// Returns the new position, or `None` (nothing changed) when they are not
+    /// one unbroken chain within the reorg limit.
+    async fn include_stored_blocks(&self, height: u32) -> Result<Option<u32>, String> {
+        let end = self
+            .postgres
+            .stored_chain_end(height, self.config.max_reorg_depth)
+            .await
+            .map_err(|e| format!("DB read error above {height}: {e}"))?;
+        if let Some(end) = end {
+            self.postgres
+                .update_checkpoint("last_indexed_height", &end.to_string())
+                .await
+                .map_err(|e| format!("Checkpoint error: {e}"))?;
+        }
+        Ok(end)
     }
 
     /// Index one block from an offline source and all its transactions.
@@ -672,16 +711,27 @@ impl Indexer {
         height: u32,
         block_hash: &str,
         raw_block: &[u8],
-    ) -> Result<LiveBlockOutcome, String> {
+    ) -> Result<LiveBlockResult, String> {
         let (mut transactions, mut header) =
             self.parse_encoded_block(height, block_hash, raw_block)?;
         let flows = self.resolve_live_prevouts(rpc, &mut transactions).await?;
         let needs_ironwood_root =
             Self::apply_node_block_info(rpc, height, block_hash, &mut header).await?;
 
-        let (_, flow_count) = self
+        // Before the commit: a restart never revisits a committed block, and a
+        // file for a refused block is harmless because names include the hash.
+        if let Err(error) = self.block_spool.store(height, block_hash, raw_block).await {
+            tracing::warn!(
+                height,
+                %error,
+                spool = ?self.block_spool.directory(),
+                "recent-block spool write failed; indexing the block without it"
+            );
+        }
+
+        let written = match self
             .postgres
-            .batch_insert_with_header_and_flows(
+            .insert_live_block(
                 height,
                 block_hash,
                 header.time,
@@ -690,23 +740,23 @@ impl Indexer {
                 &header,
             )
             .await
-            .map_err(|e| format!("DB insert error: {e}"))?;
+            .map_err(|e| format!("DB insert error: {e}"))?
+        {
+            LiveBlockWrite::Written(written) => written,
+            LiveBlockWrite::ParentMismatch { stored_parent } => {
+                return Ok(LiveBlockResult::ParentMismatch { stored_parent })
+            }
+            LiveBlockWrite::HeightConflict { stored_hash } => {
+                return Ok(LiveBlockResult::HeightConflict { stored_hash })
+            }
+        };
 
-        if let Err(error) = self.block_spool.store(height, block_hash, raw_block).await {
-            tracing::warn!(
-                height,
-                %error,
-                spool = ?self.block_spool.directory(),
-                "canonical block committed but recent-block spool write failed"
-            );
-        }
-
-        Ok(LiveBlockOutcome {
+        Ok(LiveBlockResult::Indexed(LiveBlockOutcome {
             tx_count: transactions.len() as u32,
-            flow_count: flow_count as u32,
+            flow_count: written.flow_count as u32,
             needs_ironwood_root,
             final_orchard_root: header.final_orchard_root,
-        })
+        }))
     }
 
     /// Replace one historical block that is not on the node's chain with the
@@ -870,7 +920,7 @@ impl Indexer {
         rpc: &crate::db::ZebraRpc,
         height: u32,
         block_hash: &str,
-    ) -> Result<LiveBlockOutcome, String> {
+    ) -> Result<LiveBlockResult, String> {
         let raw_hex = rpc.get_raw_block_hex(block_hash).await?;
         let raw_block =
             hex::decode(raw_hex).map_err(|e| format!("Invalid raw block hex at {height}: {e}"))?;
@@ -1007,17 +1057,19 @@ impl Indexer {
     /// Uses gRPC streaming for instant block notifications when available,
     /// falls back to bounded JSON-RPC polling otherwise.
     pub async fn live(&self) -> Result<(), String> {
+        self.live_with_rpc(crate::db::ZebraRpc::from_env()?).await
+    }
+
+    /// [`Self::live`] with a given node client instead of one from the environment.
+    pub async fn live_with_rpc(&self, rpc: crate::db::ZebraRpc) -> Result<(), String> {
         use crate::db::grpc::proto::BlockHashAndHeight;
-        use crate::db::{
-            connect_chain_tip_stream, supervise_block_stream, BlockPayloadCache, ZebraRpc,
-        };
+        use crate::db::{connect_chain_tip_stream, supervise_block_stream, BlockPayloadCache};
         use tonic::Streaming;
 
         println!("🔴 Starting live indexer...");
         println!("   Press Ctrl+C to stop");
         println!("────────────────────────────────────────────────────────────");
 
-        let rpc = ZebraRpc::from_env()?;
         println!("   ✅ JSON-RPC client initialized");
         tokio::spawn(crate::db::observations::observe_local_tip(
             rpc.clone(),
@@ -1082,9 +1134,20 @@ impl Indexer {
             println!("   ℹ️ ZEBRA_GRPC_URL not set — using configured fallback polling");
         }
 
+        // Set after a parent mismatch so the reorg check runs at once instead of
+        // waiting for the next tip. Consecutive mismatches fall back to the
+        // normal trigger, so a node that keeps switching cannot cause a spin.
+        let mut recheck_now = false;
+        // Lowest and highest rolled-back height whose archive entries still have
+        // to be linked to the canonical chain. Kept across batches, because a
+        // replacement can stop partway and resume without another reorg.
+        let mut unlinked_orphans: Option<(u32, u32)> = None;
         loop {
+            let rechecking = std::mem::take(&mut recheck_now);
             // Wait for trigger: gRPC tip notification OR configured polling timeout
-            if let Some(ref mut stream) = grpc_stream {
+            if rechecking {
+                // The chain just changed under the last batch.
+            } else if let Some(ref mut stream) = grpc_stream {
                 tokio::select! {
                     msg = stream.message() => {
                         match msg {
@@ -1141,14 +1204,16 @@ impl Indexer {
                 .await?;
 
             // Check for reorgs before indexing new blocks
-            let mut reorg_fork_height: Option<u32> = None;
             if last_indexed > 0 {
                 match self
                     .detect_and_handle_reorg(&rpc, last_indexed, rpc_tip)
                     .await
                 {
                     Ok(Some(new_checkpoint)) => {
-                        reorg_fork_height = Some(new_checkpoint + 1);
+                        let (low, high) =
+                            unlinked_orphans.unwrap_or((new_checkpoint + 1, last_indexed));
+                        unlinked_orphans =
+                            Some((low.min(new_checkpoint + 1), high.max(last_indexed)));
                         println!(
                             "   🔄 Reorg handled, resuming from height {}",
                             new_checkpoint + 1
@@ -1228,12 +1293,47 @@ impl Indexer {
                     };
 
                     match result {
-                        Ok(LiveBlockOutcome {
+                        Ok(LiveBlockResult::ParentMismatch { stored_parent }) => {
+                            println!(
+                                "   🔀 Block {} ({}) does not extend stored block {} ({}); checking for a reorg",
+                                height,
+                                source_block.hash,
+                                height.saturating_sub(1),
+                                stored_parent
+                            );
+                            recheck_now = !rechecking;
+                            break;
+                        }
+                        Ok(LiveBlockResult::HeightConflict { stored_hash }) => {
+                            println!(
+                                "   🔀 Block {} is stored as {} but the node has {}",
+                                height, stored_hash, source_block.hash
+                            );
+                            match self.include_stored_blocks(height).await? {
+                                Some(end) => {
+                                    println!(
+                                        "   🔀 Stored blocks {height}-{end} are above the indexed position; checking for a reorg"
+                                    );
+                                    recheck_now = !rechecking;
+                                }
+                                None => {
+                                    let error = format!(
+                                        "stored block {stored_hash} differs from the node's {} and the stored blocks from there up are not one chain of at most {} blocks on top of the indexed position; manual intervention required",
+                                        source_block.hash, self.config.max_reorg_depth
+                                    );
+                                    self.record_failure("live", height, &error).await?;
+                                    failure_state_active = true;
+                                    println!("   ❌ Block {} error: {}", height, error);
+                                }
+                            }
+                            break;
+                        }
+                        Ok(LiveBlockResult::Indexed(LiveBlockOutcome {
                             tx_count,
                             flow_count,
                             needs_ironwood_root,
                             final_orchard_root,
-                        }) => {
+                        })) => {
                             if needs_ironwood_root
                                 && ironwood_root_sender
                                     .try_send(IronwoodRootRequest {
@@ -1300,13 +1400,15 @@ impl Indexer {
                     println!("   ✅ Synced to block {}", last_success);
 
                     // After re-indexing post-reorg, backfill canonical hashes and clean false orphans
-                    if let Some(fork_h) = reorg_fork_height {
-                        if let Err(e) = self
+                    if let Some((low, high)) = unlinked_orphans {
+                        match self
                             .postgres
-                            .finalize_orphans_after_reindex(fork_h, last_success)
+                            .finalize_orphans_after_reindex(low, last_success)
                             .await
                         {
-                            println!("   ⚠️ Orphan finalization error: {}", e);
+                            Ok(()) if last_success >= high => unlinked_orphans = None,
+                            Ok(()) => {}
+                            Err(e) => println!("   ⚠️ Orphan finalization error: {}", e),
                         }
                     }
                 }

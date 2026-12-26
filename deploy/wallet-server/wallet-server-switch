@@ -1,0 +1,26 @@
+#!/bin/bash
+# Choose which wallet server answers on 127.0.0.1:9067 (the API and Caddy use it).
+# The other one keeps running on 127.0.0.1:19067, in sync and ready to take over.
+# Usage: wallet-server-switch ztreamer|lightwalletd
+set -euo pipefail
+case "${1:-}" in
+  ztreamer) z=9067 l=19067 ;;
+  lightwalletd) z=19067 l=9067 ;;
+  *) echo "usage: $0 ztreamer|lightwalletd" >&2; exit 2 ;;
+esac
+D=/etc/systemd/system
+mkdir -p $D/ztreamer.service.d $D/lightwalletd.service.d
+printf '[Service]\nEnvironment=GRPC_LISTEN=127.0.0.1:%s\n' $z > $D/ztreamer.service.d/port.conf
+printf '[Service]\nExecStart=\nExecStart=/root/lightwalletd/lightwalletd --config /root/lightwalletd/lightwalletd.yml --grpc-bind-addr 127.0.0.1:%s --http-bind-addr=127.0.0.1:9068 --no-tls-very-insecure\n' $l > $D/lightwalletd.service.d/port.conf
+systemctl daemon-reload
+systemctl stop ztreamer lightwalletd
+systemctl start --no-block ztreamer lightwalletd
+for _ in $(seq 1 60); do
+  sleep 0.5
+  if curl -sf -m 2 --http2-prior-knowledge -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @<(printf '\0\0\0\0\0') -o /dev/null -D - \
+    http://127.0.0.1:9067/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock 2>/dev/null | grep -qi '^grpc-status: *0'; then
+    echo "$1 is answering on 9067"; exit 0
+  fi
+done
+echo "$1 did not answer on 9067 within 30 s" >&2
+exit 1

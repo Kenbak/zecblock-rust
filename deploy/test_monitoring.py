@@ -390,6 +390,60 @@ FULL_PROBE = {'observers': True, 'receipts': True, 'misses': True, 'coverage_042
               'gossip': True, 'snapshots': True, 'census_version': True}
 
 
+class WalletServerTests(unittest.TestCase):
+    TIP = 3703428
+    HEIGHTS = list(range(3703417, 3703427))
+
+    @staticmethod
+    def enabled(cmd):
+        return Result(0, 'enabled\n') if cmd[-1] == 'lightwalletd.service' else Result(1, 'not-found\n')
+
+    @staticmethod
+    def frame(message):
+        return b'\0' + len(message).to_bytes(4, 'big') + message
+
+    def http(self, *, tip=TIP, blocks=HEIGHTS, status='0', scan=HEIGHTS):
+        def reply(args, body):
+            if args[-1].endswith('/GetLatestBlock'):
+                return None if tip is None else ('grpc-status: 0\r\n', self.frame(b'\x08' + host.varint(tip)))
+            if args[-1].endswith('/GetBlockRange'):
+                a, b = (b'\x08' + host.varint(h) for h in (self.HEIGHTS[0], self.HEIGHTS[-1]))
+                self.assertEqual(body, self.frame(b'\x0a' + bytes([len(a)]) + a + b'\x12' + bytes([len(b)]) + b))
+                # proto version, height, a 32-byte hash: the shape of a compact block
+                return f'grpc-status: {status}\r\n', b''.join(
+                    self.frame(b'\x08\x01\x10' + host.varint(h) + b'\x1a\x20' + b'\x10' * 32) for h in blocks)
+            self.assertEqual(json.loads(body), {'startHeight': self.HEIGHTS[0], 'endHeight': self.HEIGHTS[-1]})
+            return None if scan is None else ('', json.dumps({'blocks': [{'height': str(h)} for h in scan]}).encode())
+        return reply
+
+    def values(self, **kw):
+        m = host.Metrics()
+        host.collect_wallet_server(m, runner=self.enabled, http=self.http(**kw))
+        return dict(re.findall(r'^zecblock_(\w+)\{network="mainnet"\} (\d+)$', m.render(), re.M))
+
+    def test_healthy(self):
+        self.assertEqual(self.values(), {'wallet_server_up': '1', 'wallet_server_tip_height': str(self.TIP),
+                                         'wallet_server_recent_blocks_ok': '1', 'inbox_scan_ok': '1'})
+
+    def test_current_tip_with_failing_blocks(self):
+        v = self.values(blocks=[], status='2', scan=None)
+        self.assertEqual((v['wallet_server_up'], v['wallet_server_recent_blocks_ok'], v['inbox_scan_ok']), ('1', '0', '0'))
+
+    def test_missing_or_wrong_blocks_fail(self):
+        self.assertEqual(self.values(blocks=self.HEIGHTS[:-1])['wallet_server_recent_blocks_ok'], '0')
+        self.assertEqual(self.values(blocks=self.HEIGHTS, status='13')['wallet_server_recent_blocks_ok'], '0')
+        self.assertEqual(self.values(scan=self.HEIGHTS[1:])['inbox_scan_ok'], '0')
+
+    def test_down(self):
+        v = self.values(tip=None)
+        self.assertEqual(v, {'wallet_server_up': '0', 'wallet_server_recent_blocks_ok': '0', 'inbox_scan_ok': '0'})
+
+    def test_hosts_without_a_wallet_server_report_nothing(self):
+        m = host.Metrics()
+        host.collect_wallet_server(m, runner=lambda cmd: Result(1, 'disabled\n'), http=lambda *a: self.fail('called'))
+        self.assertNotIn('wallet_server', m.render())
+
+
 class CaptureExporterTests(unittest.TestCase):
     def test_query_only_references_probed_objects(self):
         q = capture.build_query({'observers': True})

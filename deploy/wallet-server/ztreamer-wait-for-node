@@ -1,0 +1,28 @@
+#!/bin/bash
+# ExecStartPre for ztreamer.service: succeed only when the node accepts the RPC
+# cookie this start was given.
+#
+# The node writes a new cookie some time after it starts. A Ztreamer started
+# before that holds the old cookie and waits forever while systemd shows it as
+# running. Failing here makes systemd start again (Restart=always), and each
+# start copies the cookie file afresh.
+# Usage: ztreamer-wait-for-node RPC_URL COOKIE_FILE
+set -uo pipefail
+url="${1:?RPC URL}" cookie_file="${2:?cookie file}"
+for _ in $(seq 1 20); do
+  # The cookie goes through stdin so it never appears in the process list.
+  code="$(printf 'user = "%s"\n' "$(<"${cookie_file}")" | curl -s -m 5 -K - -o /dev/null \
+    -w '%{http_code}' -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' "${url}")"
+  rc=$?
+  [[ "${code}" == 200 ]] && exit 0
+  # 7 = nothing listening yet. Zakura answers a wrong cookie by closing the
+  # connection (52), not with an HTTP error.
+  if [[ "${rc}" != 7 ]]; then
+    echo "node refused the login (curl ${rc}, HTTP ${code}); starting again with a fresh copy" >&2
+    exit 1
+  fi
+  sleep 2
+done
+echo "node is not listening; starting again with a fresh copy of the login" >&2
+exit 1
