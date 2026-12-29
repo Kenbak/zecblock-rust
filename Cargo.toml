@@ -8,7 +8,7 @@ license = "MIT"
 
 [dependencies]
 # RUSTSEC-2026-0386 affects 1.52; the Dependency security job checks this line.
-tokio = { version = "~1.54.2", features = ["full"] }
+tokio = { version = "~1.55.0", features = ["full"] }
 
 # Database
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono"] }
